@@ -82,6 +82,20 @@ struct IterativeDemappingStats {
   std::size_t canceled = 0; // Work interrupted by cancellation.
 };
 
+struct CandidateAcquisitionStats {
+  std::size_t primary = 0;
+  std::size_t secondary = 0;
+  std::size_t frequency_suppressed = 0;
+  std::size_t time_aware_retained = 0;
+  std::size_t refined_duplicates = 0;
+  std::size_t attempts = 0;
+  std::size_t bp_attempts = 0;
+  std::size_t recoveries = 0;
+  std::size_t limit_skipped = 0;
+  std::size_t budget_skipped = 0;
+  std::uint64_t elapsed_us = 0;
+};
+
 // Summary emitted after a decode pass.
 struct DecodeFinished {
   std::size_t decoded = 0;
@@ -90,6 +104,8 @@ struct DecodeFinished {
   bool optional_work_skipped = false;
   bool canceled = false;
   std::array<IterativeDemappingStats, 5> iterative_demapping{};
+  // Normal, Fast, Turbo, Slow, Ultra. Counts primary candidates across SIC passes.
+  std::array<CandidateAcquisitionStats, 5> candidate_acquisition{};
 };
 
 // A UI-oriented spectrum snapshot.
@@ -134,6 +150,10 @@ struct EngineConfig {
   // Variable-to-check belief-propagation message damping in [0.0, 1.0).
   // 0.0 preserves undamped belief propagation.
   float ldpc_damping = 0.3f;
+  bool secondary_timing_peaks = true;
+  bool time_aware_candidate_suppression = true;
+  int secondary_candidate_limit = 8;
+  float candidate_timing_radius = 0.5f;
 };
 
 // Request to encode and transmit a user message.

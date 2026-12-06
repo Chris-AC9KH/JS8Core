@@ -55,6 +55,12 @@ struct DecodeParams {
   // Variable-to-check belief-propagation message damping in [0.0, 1.0).
   // 0.0 preserves undamped belief propagation.
   float ldpc_damping = 0.3f;
+  bool secondary_timing_peaks = true;
+  bool time_aware_candidate_suppression = true;
+  // Limits additional ordinary candidates per submode, clamped to [0, 32].
+  int secondary_candidate_limit = 8;
+  // Joint suppression radius, in symbols, clamped to [0.25, 1.5].
+  float candidate_timing_radius = 0.5f;
 };
 
 struct DecodeState {

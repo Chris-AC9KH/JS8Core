@@ -121,6 +121,7 @@ int main(int argc, char** argv) {
   bool records = false, wrap = false, valid = true, tracked_sic = true, deep_sync = true;
   bool adaptive_sic = true;
   bool iterative_demapping = false;
+  bool secondary_timing_peaks = false, time_aware_candidate_suppression = false;
   float ldpc_damping = DecodeParams{}.ldpc_damping;
   SymbolTracking tracking = SymbolTracking::Both;
   int mode_arg = 1;
@@ -132,6 +133,8 @@ int main(int argc, char** argv) {
     else if (option == "--adaptive-sic") adaptive_sic = true;
     else if (option == "--deep-sync") deep_sync = true;
     else if (option == "--iterative-demapping") iterative_demapping = true;
+    else if (option == "--secondary-timing-peaks") secondary_timing_peaks = true;
+    else if (option == "--time-aware-candidate-suppression") time_aware_candidate_suppression = true;
     else if (option == "--ldpc-damping" && mode_arg < argc) {
       char const* value = argv[mode_arg++];
       char* end = nullptr;
@@ -152,7 +155,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: %s [--records] [--tracking disabled|frequency|timing|both] "
                  "[--wrap] [--tracked-sic] [--adaptive-sic] [--deep-sync] [--iterative-demapping] "
-                 "[--ldpc-damping alpha] "
+                 "[--ldpc-damping alpha] [--secondary-timing-peaks] [--time-aware-candidate-suppression] "
                  "<mode A|E> <file.wav>... (tracking, tracked_sic, adaptive_sic, deep_sync default on)\n", argv[0]);
     return 2;
   }
@@ -180,6 +183,8 @@ int main(int argc, char** argv) {
     state.params.deep_sync = false;
     state.params.iterative_demapping = false;
     state.params.ldpc_damping = ldpc_damping;
+    state.params.secondary_timing_peaks = secondary_timing_peaks;
+    state.params.time_aware_candidate_suppression = time_aware_candidate_suppression;
     state.samples.assign(static_cast<std::size_t>(kJs8NtMax * kJs8RxSampleRate), 0);
     // Reject oversized input rather than writing beyond the 60-second ring.
     if (samples.size() > state.samples.size()) {

@@ -31,6 +31,11 @@ public:
 
   void stop();
   void set_clock_offset_ms(std::int64_t offset_ms) noexcept;
+  // Retunes the remainder of an in-progress transmission without restarting
+  // the symbol clock. Call from the thread that drains next_sample().
+  void set_audio_frequency(double audio_frequency_hz) noexcept {
+    audio_frequency_ = audio_frequency_hz;
+  }
   bool is_idle() const { return state_.load() == State::Idle; }
   bool is_active() const { return state_.load() == State::Active; }
   int milliseconds_until_active() const;
