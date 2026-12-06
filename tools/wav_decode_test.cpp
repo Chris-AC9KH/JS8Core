@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -120,6 +121,7 @@ int main(int argc, char** argv) {
   bool records = false, wrap = false, valid = true, tracked_sic = true, deep_sync = true;
   bool adaptive_sic = true;
   bool iterative_demapping = false;
+  float ldpc_damping = DecodeParams{}.ldpc_damping;
   SymbolTracking tracking = SymbolTracking::Both;
   int mode_arg = 1;
   while (mode_arg < argc && std::string_view(argv[mode_arg]).starts_with("--") && valid) {
@@ -130,7 +132,12 @@ int main(int argc, char** argv) {
     else if (option == "--adaptive-sic") adaptive_sic = true;
     else if (option == "--deep-sync") deep_sync = true;
     else if (option == "--iterative-demapping") iterative_demapping = true;
-    else if (option == "--tracking" && mode_arg < argc) {
+    else if (option == "--ldpc-damping" && mode_arg < argc) {
+      char const* value = argv[mode_arg++];
+      char* end = nullptr;
+      ldpc_damping = std::strtof(value, &end);
+      valid = end != value && *end == '\0' && ldpc_damping >= 0.0f && ldpc_damping < 1.0f;
+    } else if (option == "--tracking" && mode_arg < argc) {
       std::string_view value(argv[mode_arg++]);
       if (value == "disabled") tracking = SymbolTracking::Disabled;
       else if (value == "frequency") tracking = SymbolTracking::Frequency;
@@ -145,6 +152,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: %s [--records] [--tracking disabled|frequency|timing|both] "
                  "[--wrap] [--tracked-sic] [--adaptive-sic] [--deep-sync] [--iterative-demapping] "
+                 "[--ldpc-damping alpha] "
                  "<mode A|E> <file.wav>... (tracking, tracked_sic, adaptive_sic, deep_sync default on)\n", argv[0]);
     return 2;
   }
@@ -171,6 +179,7 @@ int main(int argc, char** argv) {
     state.params.adaptive_sic = false;
     state.params.deep_sync = false;
     state.params.iterative_demapping = false;
+    state.params.ldpc_damping = ldpc_damping;
     state.samples.assign(static_cast<std::size_t>(kJs8NtMax * kJs8RxSampleRate), 0);
     // Reject oversized input rather than writing beyond the 60-second ring.
     if (samples.size() > state.samples.size()) {

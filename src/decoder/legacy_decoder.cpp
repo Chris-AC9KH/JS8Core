@@ -230,7 +230,8 @@ class ChannelDecoder {
       std::optional<decoder::TrackedTrajectory>* trajectory = nullptr,
       DecodeControl const* control = nullptr, decoder::CoherentCostasPeak const* deep = nullptr,
       bool coherent_likelihood = false, int* adaptive_budget = nullptr,
-      RetryBudget* retry_budget = nullptr, IterativeCapture* iterative = nullptr);
+      RetryBudget* retry_budget = nullptr, IterativeCapture* iterative = nullptr,
+      float ldpc_damping = 0.0f);
 
   // --- Signal reconstruction -----------------------------------------------
 
@@ -703,7 +704,8 @@ auto ChannelDecoder<Mode>::attempt_decode(
     SymbolTracking tracking, int received_samples,
     std::optional<decoder::TrackedTrajectory>* trajectory, DecodeControl const* control,
     decoder::CoherentCostasPeak const* deep, [[maybe_unused]] bool coherent_likelihood,
-    int* adaptive_budget, RetryBudget* retry_budget, IterativeCapture* iterative)
+    int* adaptive_budget, RetryBudget* retry_budget, IterativeCapture* iterative,
+    float ldpc_damping)
     -> std::optional<AttemptResult> {
   if (trajectory) trajectory->reset();
   auto allowed = [&] {
@@ -1017,10 +1019,11 @@ auto ChannelDecoder<Mode>::attempt_decode(
   if (gather_near_miss) near_miss.failed_checks = max_rescue_checks + 1;
   auto run_bp = [&](std::array<float, kCodeLength> const& llrs, int pass,
                     int iterations = 60, bool early_abort = true,
-                    DecodeControl const* bp_control = nullptr) {
+                    DecodeControl const* bp_control = nullptr,
+                    float bp_damping = 0.0f) {
     int const before = near_miss.failed_checks;
     hard_errors = decoder::belief_propagation(llrs, payload, codeword, iterations, early_abort,
-        gather_near_miss ? &near_miss : nullptr, bp_control);
+        gather_near_miss ? &near_miss : nullptr, bp_control, nullptr, nullptr, bp_damping);
     if (near_miss.failed_checks < before) {
       source_pass = pass;
       near_miss_llrs = llrs;
@@ -1065,11 +1068,11 @@ auto ChannelDecoder<Mode>::attempt_decode(
     }
 
     if (pass == 2)
-      run_bp(pass_two_llrs(received_limit), pass);
+      run_bp(pass_two_llrs(received_limit), pass, 60, true, nullptr, ldpc_damping);
     else if (pass == 5)
       run_bp(rescue_llr, pass, 150, false);
     else if (pass <= 5)
-      run_bp(amplitude_llr, pass);
+      run_bp(amplitude_llr, pass, 60, true, nullptr, ldpc_damping);
     snr = -99.0f;
 
     bool accepted = accepts_codeword(pass, sync);
@@ -1391,7 +1394,8 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
                                    SymbolTracking::Disabled, count, nullptr, &control, nullptr,
                                     data.params.coherent_likelihood,
                                     data.params.adaptive_sic ? &adaptive_budget : nullptr,
-                                     &retry_budget, iterative ? &capture : nullptr);
+                                     &retry_budget, iterative ? &capture : nullptr,
+                                     data.params.ldpc_damping);
       if (!result) {
         if (capture.captured) iterative->candidates.push_back(std::move(saved));
         else if (capture.eligible && !control.is_canceled()) ++iterative->stats.budget_skipped;
@@ -1461,7 +1465,8 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
                                        hard_errors, snr, tracking_rescue_budget, emit,
                                        data.params.symbol_tracking, count,
                                        data.params.tracked_sic && !after_cancellation ? &trajectory : nullptr,
-                                       &control, nullptr, data.params.coherent_likelihood);
+                                       &control, nullptr, data.params.coherent_likelihood,
+                                       nullptr, nullptr, nullptr, data.params.ldpc_damping);
           if (!result) continue;
           if (decoded.contains(result->frame)) break;
           int const rounded_snr = static_cast<int>(std::round(snr));
@@ -1536,7 +1541,7 @@ std::size_t ChannelDecoder<Mode>::iterative_recovery(
     if (scores) {
       ++stats.attempts;
       hard_errors = decoder::belief_propagation({}, payload, codeword, 60, true,
-          nullptr, &control, &*scores, &iterations);
+          nullptr, &control, &*scores, &iterations, data.params.ldpc_damping);
     }
     stats.iterations += iterations;
     stats.elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1683,6 +1688,13 @@ std::size_t legacy_decode(DecodeState const& state,
 std::size_t decode_with_control(DecodeState const& state,
                           std::function<void(events::Variant const&)> emit_fn,
                           DecodeControl const& requested) {
+  if (!decoder::valid_ldpc_damping(state.params.ldpc_damping)) {
+    if (emit_fn) {
+      emit_fn(events::DecodeStarted{state.params.nsubmodes});
+      emit_fn(events::DecodeFinished{});
+    }
+    return 0;
+  }
   static thread_local std::unique_ptr<ChannelDecoder<ProfileA>> decoder_a;
   static thread_local std::unique_ptr<ChannelDecoder<ProfileB>> decoder_b;
   static thread_local std::unique_ptr<ChannelDecoder<ProfileC>> decoder_c;

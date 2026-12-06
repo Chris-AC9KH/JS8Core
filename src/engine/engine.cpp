@@ -197,6 +197,10 @@ class Js8EngineImpl final : public Js8Engine {
         callbacks_(std::move(callbacks)),
         deps_(deps) {
     config_.optional_decode_budget_ms = std::clamp(config_.optional_decode_budget_ms, 0, 10000);
+    if (!std::isfinite(config_.ldpc_damping) || config_.ldpc_damping < 0.0f ||
+        config_.ldpc_damping >= 1.0f) {
+      config_.ldpc_damping = 0.0f;
+    }
     ring_.samples.resize(kRingFrames);
     ring_.params.nfa = 200;
     ring_.params.nfb = 2500;
@@ -210,6 +214,7 @@ class Js8EngineImpl final : public Js8Engine {
     ring_.params.aided_redemodulation = config_.aided_redemodulation;
     ring_.params.adaptive_whitening = config_.adaptive_whitening;
     ring_.params.iterative_demapping = config_.iterative_demapping;
+    ring_.params.ldpc_damping = config_.ldpc_damping;
     ring_.params.quadratic_phase = config_.quadratic_phase;
 
     align_ring(aligned_now());

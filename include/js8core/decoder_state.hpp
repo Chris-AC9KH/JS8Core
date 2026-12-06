@@ -52,6 +52,9 @@ struct DecodeParams {
   bool quadratic_phase = true;
   // Budgeted report-only LDPC recovery using per-tone likelihoods.
   bool iterative_demapping = true;
+  // Variable-to-check belief-propagation message damping in [0.0, 1.0).
+  // 0.0 preserves undamped belief propagation.
+  float ldpc_damping = 0.3f;
 };
 
 struct DecodeState {

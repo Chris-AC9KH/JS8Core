@@ -1,9 +1,11 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "soft_likelihood.hpp"
 
@@ -31,18 +33,47 @@ struct BpNearMiss {
   std::array<std::int8_t, 174> bits{};
 };
 
+// Optional per-call diagnostics for belief_propagation(). Only populated when
+// a non-null pointer is supplied; leaves the hot path allocation-free when null.
+struct BpDiagnostics {
+  enum class StopReason {
+    None,
+    Converged,
+    EarlyAbort,
+    MaxIterations,
+    Canceled,
+    InvalidDamping,
+  };
+
+  int iterations = 0;
+  StopReason stop_reason = StopReason::None;
+  int final_failed_checks = 0;
+  int hard_decision_flips = 0;
+  float max_message_magnitude = 0.0f;
+  float mean_message_magnitude = 0.0f;
+  std::vector<int> failed_checks_per_iteration;
+};
+
+// Valid LDPC variable-to-check damping coefficient range: finite alpha in [0, 1).
+inline bool valid_ldpc_damping(float alpha) {
+  return std::isfinite(alpha) && alpha >= 0.0f && alpha < 1.0f;
+}
+
 // Sum-product belief propagation over the 174/87 LDPC code. Returns the number
 // of hard-decision disagreements for a valid codeword, or -1 when decoding
-// does not converge. Optionally retain the best nonzero syndrome across runs.
-// A canceled run does not update the caller's near miss. If tone scores are
-// supplied, initialize and update the channel messages from those scores,
-// and count disagreements against their zero-prior demapping.
+// does not converge or `damping` is outside [0, 1). Optionally retain the best
+// nonzero syndrome across runs. A canceled run does not update the caller's near
+// miss. If tone scores are supplied, initialize and update the channel messages
+// from those scores, and count disagreements against their zero-prior demapping.
+// When `damping > 0`, variable-to-check messages for iteration >= 1 are damped
+// per edge: updated = damping * previous + (1 - damping) * computed.
 int belief_propagation(std::array<float, 174> const& llr,
                        std::array<std::int8_t, 87>& payload,
                        std::array<std::int8_t, 174>& codeword,
                         int max_iterations = 60, bool early_abort = true,
                          BpNearMiss* near_miss = nullptr, DecodeControl const* control = nullptr,
-                         FrameToneScores const* tone_scores = nullptr, int* iterations = nullptr);
+                         FrameToneScores const* tone_scores = nullptr, int* iterations = nullptr,
+                         float damping = 0.0f, BpDiagnostics* diagnostics = nullptr);
 
 // Ordered statistics decoding of the 174/87 code with up to `order` (0 to 2)
 // flipped reliable bits. Always returns the closest candidate found: the

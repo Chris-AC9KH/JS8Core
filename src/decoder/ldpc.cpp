@@ -68,6 +68,25 @@ constexpr auto kParityMatrix = build_parity_matrix();
 constexpr int kMaxCheckDegree = 7;
 constexpr int kMaxBitDegree = 3;
 
+// For each check edge, find its slot in the bit's incoming messages once.
+consteval auto derive_reverse_edge_slots() {
+  std::array<std::array<std::uint8_t, kMaxCheckDegree>, data::kParityBits> slots{};
+  for (std::size_t check = 0; check < slots.size(); ++check) {
+    auto const& node = data::kCheckNodes[check];
+    for (int edge = 0; edge < node.count; ++edge) {
+      auto const& neighbors = data::kBitChecks[node.bits[edge]];
+      auto const slot = std::find(neighbors.begin(), neighbors.end(), static_cast<int>(check));
+      if (slot == neighbors.end() ||
+          std::find(slot + 1, neighbors.end(), static_cast<int>(check)) != neighbors.end()) {
+        throw "invalid reverse LDPC edge";
+      }
+      slots[check][edge] = static_cast<std::uint8_t>(slot - neighbors.begin());
+    }
+  }
+  return slots;
+}
+constexpr auto kReverseEdgeSlots = derive_reverse_edge_slots();
+
 }  // namespace
 
 std::uint8_t word_for(char c) {
@@ -125,41 +144,76 @@ int belief_propagation(std::array<float, 174> const& llr,
                        std::array<std::int8_t, 174>& codeword,
                         int max_iterations, bool early_abort,
                          BpNearMiss* near_miss, DecodeControl const* control,
-                         FrameToneScores const* tone_scores, int* iterations) {
+                         FrameToneScores const* tone_scores, int* iterations,
+                         float damping, BpDiagnostics* diagnostics) {
   using namespace data;
 
-  // Messages travelling from bits to checks, and from checks to bits.
-  std::array<std::array<float, kMaxBitDegree>, kCodeLength> bit_to_check{};
-  std::array<std::array<float, kMaxCheckDegree>, kParityBits> check_to_bit{};
+  if (iterations) *iterations = 0;
+  if (diagnostics) *diagnostics = {};
+  if (!valid_ldpc_damping(damping)) {
+    if (diagnostics) diagnostics->stop_reason = BpDiagnostics::StopReason::InvalidDamping;
+    return -1;
+  }
+  if (diagnostics && max_iterations >= 0) {
+    diagnostics->failed_checks_per_iteration.reserve(static_cast<std::size_t>(max_iterations) + 1);
+  }
+
+  // Messages are indexed by receiving node and edge.
+  std::array<std::array<float, kMaxBitDegree>, kCodeLength> check_to_bit{};
+  std::array<std::array<float, kMaxCheckDegree>, kParityBits> bit_to_check{};
   std::array<std::array<float, kMaxCheckDegree>, kParityBits> check_tanh{};
   std::array<float, kCodeLength> posterior{};
+  std::array<std::int8_t, kCodeLength> prev_codeword{};
+  double message_mag_sum = 0.0;
+  std::size_t message_mag_count = 0;
   BpNearMiss best;
   if (near_miss) best.failed_checks = near_miss->failed_checks;
   auto remember = [&] {
     if (near_miss && best.failed_checks < near_miss->failed_checks) *near_miss = best;
   };
+  auto finish_diag = [&](BpDiagnostics::StopReason reason, int iter, int failed) {
+    if (!diagnostics) return;
+    diagnostics->stop_reason = reason;
+    diagnostics->iterations = iter;
+    diagnostics->final_failed_checks = failed;
+    if (message_mag_count > 0) {
+      diagnostics->mean_message_magnitude =
+          static_cast<float>(message_mag_sum / static_cast<double>(message_mag_count));
+    }
+  };
 
   int stalled = 0;
   int previous_failures = 0;
+  int last_failed_checks = 0;
+  int last_iteration = 0;
+  bool early_aborted = false;
   FrameLlrs initial_channel;
   FrameLlrs updated_channel;
   auto const* channel = &llr;
   auto const* original = &llr;
-  if (iterations) *iterations = 0;
   if (tone_scores) {
-    if (control && !control->allow_optional()) return -1;
+    if (control && !control->allow_optional()) {
+      finish_diag(BpDiagnostics::StopReason::Canceled, 0, 0);
+      return -1;
+    }
     demap_with_priors(*tone_scores, {}, initial_channel);
     channel = original = &initial_channel;
   }
 
+  float const one_minus_damping = 1.0f - damping;
+
   for (int iteration = 0; iteration <= max_iterations; ++iteration) {
-    if (control && !control->allow_optional()) return -1;
+    if (control && !control->allow_optional()) {
+      finish_diag(BpDiagnostics::StopReason::Canceled, iteration, last_failed_checks);
+      return -1;
+    }
     if (iterations && !tone_scores) *iterations = iteration;
+    last_iteration = iteration;
     // Posterior log-likelihood ratio for every coded bit.
     for (int bit = 0; bit < kCodeLength; ++bit) {
       float value = (*channel)[static_cast<std::size_t>(bit)];
       for (int k = 0; k < kMaxBitDegree; ++k) {
-        value += bit_to_check[static_cast<std::size_t>(bit)]
+        value += check_to_bit[static_cast<std::size_t>(bit)]
                               [static_cast<std::size_t>(k)];
       }
       posterior[static_cast<std::size_t>(bit)] = value;
@@ -168,6 +222,18 @@ int belief_propagation(std::array<float, 174> const& llr,
     for (int bit = 0; bit < kCodeLength; ++bit) {
       codeword[static_cast<std::size_t>(bit)] =
           posterior[static_cast<std::size_t>(bit)] > 0.0f ? 1 : 0;
+    }
+
+    if (diagnostics) {
+      if (iteration > 0) {
+        for (int bit = 0; bit < kCodeLength; ++bit) {
+          if (codeword[static_cast<std::size_t>(bit)] !=
+              prev_codeword[static_cast<std::size_t>(bit)]) {
+            ++diagnostics->hard_decision_flips;
+          }
+        }
+      }
+      prev_codeword = codeword;
     }
 
     int failed_checks = 0;
@@ -179,9 +245,14 @@ int belief_propagation(std::array<float, 174> const& llr,
       }
       if ((parity & 1) != 0) ++failed_checks;
     }
+    last_failed_checks = failed_checks;
+    if (diagnostics) diagnostics->failed_checks_per_iteration.push_back(failed_checks);
 
     if (failed_checks == 0) {
-      if (control && !control->allow_optional()) return -1;
+      if (control && !control->allow_optional()) {
+        finish_diag(BpDiagnostics::StopReason::Canceled, iteration, 0);
+        return -1;
+      }
       remember();
       std::copy(codeword.begin() + kParityBits, codeword.end(),
                 payload.begin());
@@ -191,6 +262,7 @@ int belief_propagation(std::array<float, 174> const& llr,
         float const sign = (2 * codeword[static_cast<std::size_t>(bit)] - 1);
         if (sign * (*original)[static_cast<std::size_t>(bit)] < 0.0f) ++errors;
       }
+      finish_diag(BpDiagnostics::StopReason::Converged, iteration, 0);
       return errors;
     }
 
@@ -198,26 +270,40 @@ int belief_propagation(std::array<float, 174> const& llr,
     if (iteration > 0) {
       int const delta = failed_checks - previous_failures;
       stalled = delta < 0 ? 0 : stalled + 1;
-      if (early_abort && stalled >= 5 && iteration >= 10 && failed_checks > 15) break;
+      if (early_abort && stalled >= 5 && iteration >= 10 && failed_checks > 15) {
+        early_aborted = true;
+        break;
+      }
     }
     previous_failures = failed_checks;
     if (tone_scores && iteration == max_iterations) break;
 
     // Bit-to-check messages: posterior minus the incoming check message.
+    // Variable-to-check damping blends the previous edge message with the
+    // newly computed message for iteration >= 1 (iteration 0 initializes state).
     for (int check = 0; check < kParityBits; ++check) {
       CheckNode const& node = kCheckNodes[static_cast<std::size_t>(check)];
       for (int j = 0; j < node.count; ++j) {
         int const bit = node.bits[j];
-        float message = posterior[static_cast<std::size_t>(bit)];
-        for (int k = 0; k < kMaxBitDegree; ++k) {
-          if (kBitChecks[static_cast<std::size_t>(bit)]
-                       [static_cast<std::size_t>(k)] == check) {
-            message -= bit_to_check[static_cast<std::size_t>(bit)]
-                                    [static_cast<std::size_t>(k)];
+        auto const slot_index = kReverseEdgeSlots[check][j];
+        float message = posterior[bit] - check_to_bit[bit][slot_index];
+        auto& slot = bit_to_check[static_cast<std::size_t>(check)]
+                                 [static_cast<std::size_t>(j)];
+        if (damping > 0.0f && iteration > 0 &&
+            std::isfinite(slot) && std::isfinite(message)) {
+          message = damping * slot + one_minus_damping * message;
+        }
+        slot = message;
+        if (diagnostics) {
+          float const mag = std::abs(message);
+          if (std::isfinite(mag)) {
+            if (mag > diagnostics->max_message_magnitude) {
+              diagnostics->max_message_magnitude = mag;
+            }
+            message_mag_sum += static_cast<double>(mag);
+            ++message_mag_count;
           }
         }
-        check_to_bit[static_cast<std::size_t>(check)]
-                    [static_cast<std::size_t>(j)] = message;
       }
     }
 
@@ -226,7 +312,7 @@ int belief_propagation(std::array<float, 174> const& llr,
       for (int j = 0; j < node.count; ++j) {
         check_tanh[static_cast<std::size_t>(check)]
                   [static_cast<std::size_t>(j)] = std::tanh(
-                      -check_to_bit[static_cast<std::size_t>(check)]
+                       -bit_to_check[static_cast<std::size_t>(check)]
                                    [static_cast<std::size_t>(j)] /
                       2.0f);
       }
@@ -250,18 +336,21 @@ int belief_propagation(std::array<float, 174> const& llr,
         // produces infinities which poison subsequent message passes.
         constexpr float kTanhLimit = 1.0f - 1.0e-6f;
         product = std::clamp(product, -kTanhLimit, kTanhLimit);
-        bit_to_check[static_cast<std::size_t>(bit)]
+        check_to_bit[static_cast<std::size_t>(bit)]
                     [static_cast<std::size_t>(k)] =
             2.0f * std::atanh(-product);
       }
     }
     if (tone_scores) {
-      if (control && !control->allow_optional()) return -1;
+      if (control && !control->allow_optional()) {
+        finish_diag(BpDiagnostics::StopReason::Canceled, iteration + 1, last_failed_checks);
+        return -1;
+      }
       // This buffer is indexed by bit, and now holds the messages just
       // received from the checks. Sum them without adding channel evidence.
       FrameLlrs extrinsic{};
       for (int bit = 0; bit < kCodeLength; ++bit)
-        for (float message : bit_to_check[static_cast<std::size_t>(bit)])
+        for (float message : check_to_bit[static_cast<std::size_t>(bit)])
           extrinsic[static_cast<std::size_t>(bit)] += message;
       demap_with_priors(*tone_scores, extrinsic, updated_channel);
       channel = &updated_channel;
@@ -269,7 +358,14 @@ int belief_propagation(std::array<float, 174> const& llr,
     }
   }
 
-  if (!control || control->allow_optional()) remember();
+  bool const allowed = !control || control->allow_optional();
+  if (allowed) remember();
+  auto reason = BpDiagnostics::StopReason::MaxIterations;
+  if (!allowed) reason = BpDiagnostics::StopReason::Canceled;
+  else if (early_aborted) reason = BpDiagnostics::StopReason::EarlyAbort;
+  finish_diag(reason,
+              tone_scores && !early_aborted ? max_iterations : last_iteration,
+              last_failed_checks);
   return -1;
 }
 
