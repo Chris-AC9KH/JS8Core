@@ -3,9 +3,9 @@
 #include <string_view>
 
 // Authoritative library version. CMake reads these values for package versioning.
-#define JS8CORE_VERSION_MAJOR 0
-#define JS8CORE_VERSION_MINOR 1
-#define JS8CORE_VERSION_PATCH 0
+#define JS8CORE_VERSION_MAJOR 1
+#define JS8CORE_VERSION_MINOR 0
+#define JS8CORE_VERSION_PATCH 1
 
 #define JS8CORE_DETAIL_STRINGIFY_IMPL(value) #value
 #define JS8CORE_DETAIL_STRINGIFY(value) JS8CORE_DETAIL_STRINGIFY_IMPL(value)
