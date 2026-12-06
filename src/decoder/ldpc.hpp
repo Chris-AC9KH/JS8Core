@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <string>
 
+#include "soft_likelihood.hpp"
+
 namespace js8core {
 struct DecodeControl;
 }
@@ -32,12 +34,15 @@ struct BpNearMiss {
 // Sum-product belief propagation over the 174/87 LDPC code. Returns the number
 // of hard-decision disagreements for a valid codeword, or -1 when decoding
 // does not converge. Optionally retain the best nonzero syndrome across runs.
-// A canceled run does not update the caller's near miss.
+// A canceled run does not update the caller's near miss. If tone scores are
+// supplied, initialize and update the channel messages from those scores,
+// and count disagreements against their zero-prior demapping.
 int belief_propagation(std::array<float, 174> const& llr,
                        std::array<std::int8_t, 87>& payload,
                        std::array<std::int8_t, 174>& codeword,
                         int max_iterations = 60, bool early_abort = true,
-                        BpNearMiss* near_miss = nullptr, DecodeControl const* control = nullptr);
+                         BpNearMiss* near_miss = nullptr, DecodeControl const* control = nullptr,
+                         FrameToneScores const* tone_scores = nullptr, int* iterations = nullptr);
 
 // Ordered statistics decoding of the 174/87 code with up to `order` (0 to 2)
 // flipped reliable bits. Always returns the closest candidate found: the

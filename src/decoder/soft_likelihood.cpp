@@ -54,8 +54,10 @@ std::optional<SoftToneModel> estimate_soft_tone_model(std::span<PilotTone const>
   return SoftToneModel{noise, (total - noise) / total};
 }
 
-std::optional<SymbolLlrs> soft_symbol_llrs(ToneMagnitudes const& magnitudes,
-                                         SoftToneModel const& model) {
+namespace {
+
+std::optional<SymbolToneScores> soft_symbol_scores(ToneMagnitudes const& magnitudes,
+                                                  SoftToneModel const& model) {
   if (!std::isfinite(model.noise_energy) || model.noise_energy <= 0.0 ||
       !(model.signal_fraction >= 0.0 && model.signal_fraction <= 1.0))
     return std::nullopt;
@@ -63,32 +65,73 @@ std::optional<SymbolLlrs> soft_symbol_llrs(ToneMagnitudes const& magnitudes,
   // Under each tone hypothesis, that bin has variance N+S and the other bins
   // have variance N. Subtracting the common noise-only log likelihood leaves
   // |Z[k]|² * (1/N - 1/(N+S)); the determinant penalty is also common.
-  std::array<double, 8> scores{};
+  SymbolToneScores scores{};
   for (std::size_t tone = 0; tone < scores.size(); ++tone) {
     scores[tone] = (energy(magnitudes[tone]) * model.signal_fraction) / model.noise_energy;
     if (!std::isfinite(scores[tone])) return std::nullopt;
   }
 
+  return scores;
+}
+
+SymbolLlrs demap_symbol(SymbolToneScores const& scores, SymbolLlrs const& extrinsic,
+                        double limit) {
   SymbolLlrs llrs{};
+  // Use the same summation order for both halves: k and k | mask have the
+  // same other bits. Uniform tone scores therefore give exactly zero LLR.
   for (std::size_t bit = 0; bit < llrs.size(); ++bit) {
-    auto const group = [mask = 4u >> bit](std::size_t tone) { return (tone & mask) != 0; };
-    std::array<double, 2> peak{};
-    for (std::size_t tone = 0; tone < scores.size(); ++tone)
-      peak[group(tone)] = std::max(peak[group(tone)], scores[tone]);
-    std::array<double, 2> sum{};
-    for (std::size_t tone = 0; tone < scores.size(); ++tone)
-      sum[group(tone)] += std::exp(scores[tone] - peak[group(tone)]);
-    // Take the peak difference separately so very large equal peaks don't
-    // round away the effect of the other tones.
-    double const llr = (peak[1] - peak[0]) + (std::log(sum[1]) - std::log(sum[0]));
-    llrs[bit] = static_cast<float>(std::clamp(llr, -kMaxLlr, kMaxLlr));
+    auto const mask = 4u >> bit;
+    auto const other_mask1 = 4u >> ((bit + 1) % 3);
+    auto const other_mask2 = 4u >> ((bit + 2) % 3);
+    double const prior1 = std::clamp<double>(extrinsic[(bit + 1) % 3], -limit, limit);
+    double const prior2 = std::clamp<double>(extrinsic[(bit + 2) % 3], -limit, limit);
+    double peak0 = -std::numeric_limits<double>::infinity();
+    double peak1 = peak0;
+    for (std::size_t tone = 0; tone < scores.size(); ++tone) {
+      if (tone & mask) continue;
+      peak0 = std::max(peak0, scores[tone]);
+      peak1 = std::max(peak1, scores[tone | mask]);
+    }
+    double sum0 = 0.0, sum1 = 0.0;
+    for (std::size_t tone = 0; tone < scores.size(); ++tone) {
+      if (tone & mask) continue;
+      double const prior = (tone & other_mask1 ? prior1 : 0.0) +
+                           (tone & other_mask2 ? prior2 : 0.0);
+      sum0 += std::exp((scores[tone] - peak0) + prior);
+      sum1 += std::exp((scores[tone | mask] - peak1) + prior);
+    }
+    double const llr = (peak1 - peak0) + (std::log(sum1) - std::log(sum0));
+    llrs[bit] = static_cast<float>(std::clamp(llr, -limit, limit));
   }
   return llrs;
 }
 
-std::optional<FrameLlrs> soft_frame_llrs(FrameToneMagnitudes const& magnitudes,
-                                       protocol::CostasArray const& costas,
-                                       int frame_start, int samples_per_symbol, int available_samples) {
+} // namespace
+
+void demap_with_priors(FrameToneScores const& scores, FrameLlrs const& extrinsic,
+                       FrameLlrs& result) {
+  for (std::size_t symbol = 0; symbol < scores.size(); ++symbol) {
+    std::size_t const bit = 3 * symbol;
+    auto const llrs = demap_symbol(scores[symbol],
+        {extrinsic[bit], extrinsic[bit + 1], extrinsic[bit + 2]}, 20.0);
+    std::copy(llrs.begin(), llrs.end(), result.begin() + bit);
+  }
+}
+
+std::optional<SymbolLlrs> soft_symbol_llrs(ToneMagnitudes const& magnitudes,
+                                         SoftToneModel const& model) {
+  auto const scores = soft_symbol_scores(magnitudes, model);
+  if (!scores) return std::nullopt;
+  return demap_symbol(*scores, {}, kMaxLlr);
+}
+
+namespace {
+
+template <typename Result, typename StoreSymbol>
+std::optional<Result> soft_frame(FrameToneMagnitudes const& magnitudes,
+                                        protocol::CostasArray const& costas,
+                                        int frame_start, int samples_per_symbol,
+                                        int available_samples, StoreSymbol store_symbol) {
   if (samples_per_symbol <= 0 || available_samples <= 0) return std::nullopt;
   constexpr auto kBlockSize = protocol::CostasArray::value_type{}.size();
   constexpr auto kBlockStride = kBlockSize + data::kDataSymbols / 2;
@@ -116,18 +159,41 @@ std::optional<FrameLlrs> soft_frame_llrs(FrameToneMagnitudes const& magnitudes,
   auto const model = estimate_soft_tone_model(std::span(pilots).first(pilot_count));
   if (!model) return std::nullopt;
 
-  FrameLlrs llrs{};
-  std::size_t bit = 0;
+  Result result{};
+  std::size_t data_symbol = 0;
   for (std::size_t symbol = 0; symbol < data::kChannelSymbols; ++symbol) {
     if (symbol % kBlockStride < kBlockSize) continue;
-    if (complete(symbol)) {
-      auto const result = soft_symbol_llrs(read_tones(symbol), *model);
-      if (!result) return std::nullopt;
-      std::copy(result->begin(), result->end(), llrs.begin() + bit);
-    }
-    bit += SymbolLlrs{}.size();
+    if (complete(symbol) && !store_symbol(result, data_symbol, read_tones(symbol), *model))
+      return std::nullopt;
+    ++data_symbol;
   }
-  return llrs;
+  return result;
+}
+
+} // namespace
+
+std::optional<FrameLlrs> soft_frame_llrs(FrameToneMagnitudes const& magnitudes,
+    protocol::CostasArray const& costas, int frame_start, int samples_per_symbol,
+    int available_samples) {
+  return soft_frame<FrameLlrs>(magnitudes, costas, frame_start, samples_per_symbol,
+      available_samples, [](auto& frame, auto symbol, auto const& tones, auto const& model) {
+        auto const llrs = soft_symbol_llrs(tones, model);
+        if (!llrs) return false;
+        std::copy(llrs->begin(), llrs->end(), frame.begin() + 3 * symbol);
+        return true;
+      });
+}
+
+std::optional<FrameToneScores> soft_frame_scores(FrameToneMagnitudes const& magnitudes,
+    protocol::CostasArray const& costas, int frame_start, int samples_per_symbol,
+    int available_samples) {
+  return soft_frame<FrameToneScores>(magnitudes, costas, frame_start, samples_per_symbol,
+      available_samples, [](auto& frame, auto symbol, auto const& tones, auto const& model) {
+        auto const scores = soft_symbol_scores(tones, model);
+        if (!scores) return false;
+        frame[symbol] = *scores;
+        return true;
+      });
 }
 
 }  // namespace js8core::decoder

@@ -110,7 +110,8 @@ bool same_frame(events::Decoded const& a, events::Decoded const& b) {
   return a.data == b.data && a.type == b.type && a.utc == b.utc && a.mode == b.mode &&
       a.snr == b.snr && a.frequency == b.frequency && a.xdt == b.xdt && a.quality == b.quality &&
       a.drift_ms == b.drift_ms && a.capture_drift_ms == b.capture_drift_ms &&
-      a.tracking_used == b.tracking_used && a.after_tracked_sic == b.after_tracked_sic;
+      a.tracking_used == b.tracking_used && a.after_tracked_sic == b.after_tracked_sic &&
+      a.iterative_demapping_used == b.iterative_demapping_used;
 }
 
 }  // namespace
@@ -118,6 +119,7 @@ bool same_frame(events::Decoded const& a, events::Decoded const& b) {
 int main(int argc, char** argv) {
   bool records = false, wrap = false, valid = true, tracked_sic = true, deep_sync = true;
   bool adaptive_sic = true;
+  bool iterative_demapping = false;
   SymbolTracking tracking = SymbolTracking::Both;
   int mode_arg = 1;
   while (mode_arg < argc && std::string_view(argv[mode_arg]).starts_with("--") && valid) {
@@ -127,6 +129,7 @@ int main(int argc, char** argv) {
     else if (option == "--tracked-sic") tracked_sic = true;
     else if (option == "--adaptive-sic") adaptive_sic = true;
     else if (option == "--deep-sync") deep_sync = true;
+    else if (option == "--iterative-demapping") iterative_demapping = true;
     else if (option == "--tracking" && mode_arg < argc) {
       std::string_view value(argv[mode_arg++]);
       if (value == "disabled") tracking = SymbolTracking::Disabled;
@@ -141,7 +144,7 @@ int main(int argc, char** argv) {
        std::string_view(argv[mode_arg]) != "E" && std::string_view(argv[mode_arg]) != "e")) {
     std::fprintf(stderr,
                  "usage: %s [--records] [--tracking disabled|frequency|timing|both] "
-                 "[--wrap] [--tracked-sic] [--adaptive-sic] [--deep-sync] "
+                 "[--wrap] [--tracked-sic] [--adaptive-sic] [--deep-sync] [--iterative-demapping] "
                  "<mode A|E> <file.wav>... (tracking, tracked_sic, adaptive_sic, deep_sync default on)\n", argv[0]);
     return 2;
   }
@@ -167,6 +170,7 @@ int main(int argc, char** argv) {
     state.params.tracked_sic = false;
     state.params.adaptive_sic = false;
     state.params.deep_sync = false;
+    state.params.iterative_demapping = false;
     state.samples.assign(static_cast<std::size_t>(kJs8NtMax * kJs8RxSampleRate), 0);
     // Reject oversized input rather than writing beyond the 60-second ring.
     if (samples.size() > state.samples.size()) {
@@ -281,7 +285,25 @@ int main(int argc, char** argv) {
         ++failures;
       }
       std::fprintf(stderr, "DEEP\t%s\t%zu\t%zu\t%.3f\t%.3f\n",
-                   basename.c_str(), before.size(), results.size(), enabled_ms, deep_ms);
+                    basename.c_str(), before.size(), results.size(), enabled_ms, deep_ms);
+      enabled_ms = deep_ms;
+    }
+    if (iterative_demapping) {
+      auto const previous_cancellations = cancellations;
+      auto const before = std::move(results);
+      results.clear();
+      state.params.iterative_demapping = true;
+      double const iterative_ms = run(results);
+      bool preserved = cancellations == previous_cancellations && results.size() >= before.size() &&
+          std::equal(before.begin(), before.end(), results.begin(), same_frame);
+      for (std::size_t i = before.size(); preserved && i < results.size(); ++i)
+        preserved = results[i].iterative_demapping_used;
+      if (!preserved) {
+        std::fprintf(stderr, "%s: iterative demapping changed existing results\n", basename.c_str());
+        ++failures;
+      }
+      std::fprintf(stderr, "ITERATIVE\t%s\t%zu\t%zu\t%.3f\t%.3f\n",
+                   basename.c_str(), before.size(), results.size(), enabled_ms, iterative_ms);
     }
     int const count = static_cast<int>(baseline.size());
     for (auto const& decoded : results) {

@@ -124,7 +124,8 @@ int belief_propagation(std::array<float, 174> const& llr,
                        std::array<std::int8_t, 87>& payload,
                        std::array<std::int8_t, 174>& codeword,
                         int max_iterations, bool early_abort,
-                        BpNearMiss* near_miss, DecodeControl const* control) {
+                         BpNearMiss* near_miss, DecodeControl const* control,
+                         FrameToneScores const* tone_scores, int* iterations) {
   using namespace data;
 
   // Messages travelling from bits to checks, and from checks to bits.
@@ -140,12 +141,23 @@ int belief_propagation(std::array<float, 174> const& llr,
 
   int stalled = 0;
   int previous_failures = 0;
+  FrameLlrs initial_channel;
+  FrameLlrs updated_channel;
+  auto const* channel = &llr;
+  auto const* original = &llr;
+  if (iterations) *iterations = 0;
+  if (tone_scores) {
+    if (control && !control->allow_optional()) return -1;
+    demap_with_priors(*tone_scores, {}, initial_channel);
+    channel = original = &initial_channel;
+  }
 
   for (int iteration = 0; iteration <= max_iterations; ++iteration) {
     if (control && !control->allow_optional()) return -1;
+    if (iterations && !tone_scores) *iterations = iteration;
     // Posterior log-likelihood ratio for every coded bit.
     for (int bit = 0; bit < kCodeLength; ++bit) {
-      float value = llr[static_cast<std::size_t>(bit)];
+      float value = (*channel)[static_cast<std::size_t>(bit)];
       for (int k = 0; k < kMaxBitDegree; ++k) {
         value += bit_to_check[static_cast<std::size_t>(bit)]
                               [static_cast<std::size_t>(k)];
@@ -177,7 +189,7 @@ int belief_propagation(std::array<float, 174> const& llr,
       int errors = 0;
       for (int bit = 0; bit < kCodeLength; ++bit) {
         float const sign = (2 * codeword[static_cast<std::size_t>(bit)] - 1);
-        if (sign * llr[static_cast<std::size_t>(bit)] < 0.0f) ++errors;
+        if (sign * (*original)[static_cast<std::size_t>(bit)] < 0.0f) ++errors;
       }
       return errors;
     }
@@ -189,6 +201,7 @@ int belief_propagation(std::array<float, 174> const& llr,
       if (early_abort && stalled >= 5 && iteration >= 10 && failed_checks > 15) break;
     }
     previous_failures = failed_checks;
+    if (tone_scores && iteration == max_iterations) break;
 
     // Bit-to-check messages: posterior minus the incoming check message.
     for (int check = 0; check < kParityBits; ++check) {
@@ -241,6 +254,18 @@ int belief_propagation(std::array<float, 174> const& llr,
                     [static_cast<std::size_t>(k)] =
             2.0f * std::atanh(-product);
       }
+    }
+    if (tone_scores) {
+      if (control && !control->allow_optional()) return -1;
+      // This buffer is indexed by bit, and now holds the messages just
+      // received from the checks. Sum them without adding channel evidence.
+      FrameLlrs extrinsic{};
+      for (int bit = 0; bit < kCodeLength; ++bit)
+        for (float message : bit_to_check[static_cast<std::size_t>(bit)])
+          extrinsic[static_cast<std::size_t>(bit)] += message;
+      demap_with_priors(*tone_scores, extrinsic, updated_channel);
+      channel = &updated_channel;
+      if (iterations) *iterations = iteration + 1;
     }
   }
 

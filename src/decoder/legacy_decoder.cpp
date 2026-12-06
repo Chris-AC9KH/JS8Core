@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -33,8 +34,8 @@
 #include "decoder_tables.hpp"
 #include "frame_history.hpp"
 #include "ldpc.hpp"
-#if !defined(JS8CORE_DISABLE_SOFT_DEMAPPER)
 #include "soft_likelihood.hpp"
+#if !defined(JS8CORE_DISABLE_SOFT_DEMAPPER)
 #include "soft_likelihoods.hpp"
 #endif
 #include "symbol_tracking.hpp"
@@ -158,6 +159,25 @@ struct DeepSyncWindow {
   Frame::Map decoded;
 };
 
+constexpr std::size_t kIterativeAttemptLimit = 8;
+
+struct IterativeCandidate {
+  decoder::FrameToneMagnitudes magnitudes;
+  int start, available;
+  float frequency, offset, sync, linear_base;
+};
+
+struct IterativeCapture {
+  IterativeCandidate* candidate;
+  bool eligible = false;
+  bool captured = false;
+};
+
+struct IterativeWindow {
+  std::vector<IterativeCandidate> candidates;
+  events::IterativeDemappingStats stats;
+};
+
 // Per-submode decoder. All buffers are sized from the ModeProfile so that one
 // template instantiation handles each JS8 speed level.
 template <typename Mode>
@@ -167,9 +187,12 @@ class ChannelDecoder {
 
   std::size_t operator()(dec_data const& data, int position, int size,
                          EventEmitter emit, std::size_t& tracked_cancellations,
-                         DecodeControl const& control, DeepSyncWindow* deferred = nullptr);
+                          DecodeControl const& control, DeepSyncWindow* deferred,
+                          IterativeWindow* iterative);
   std::size_t deep_sync(dec_data const& data, DeepSyncWindow& window, EventEmitter emit,
-                        DecodeControl const& control);
+                         DecodeControl const& control);
+  std::size_t iterative_recovery(dec_data const& data, IterativeWindow& window,
+      std::span<events::Decoded const> established, EventEmitter emit, DecodeControl const& control);
 
  private:
   using Spectrum = std::array<std::complex<float>, Mode::fft_span / 2 + 1>;
@@ -207,7 +230,7 @@ class ChannelDecoder {
       std::optional<decoder::TrackedTrajectory>* trajectory = nullptr,
       DecodeControl const* control = nullptr, decoder::CoherentCostasPeak const* deep = nullptr,
       bool coherent_likelihood = false, int* adaptive_budget = nullptr,
-      RetryBudget* retry_budget = nullptr);
+      RetryBudget* retry_budget = nullptr, IterativeCapture* iterative = nullptr);
 
   // --- Signal reconstruction -----------------------------------------------
 
@@ -680,7 +703,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
     SymbolTracking tracking, int received_samples,
     std::optional<decoder::TrackedTrajectory>* trajectory, DecodeControl const* control,
     decoder::CoherentCostasPeak const* deep, [[maybe_unused]] bool coherent_likelihood,
-    int* adaptive_budget, RetryBudget* retry_budget)
+    int* adaptive_budget, RetryBudget* retry_budget, IterativeCapture* iterative)
     -> std::optional<AttemptResult> {
   if (trajectory) trajectory->reset();
   auto allowed = [&] {
@@ -1087,6 +1110,17 @@ auto ChannelDecoder<Mode>::attempt_decode(
     return finalize(std::move(frame), sync, pass != 6);
   }
 
+  // Capture the original FFT magnitudes before aided redemodulation can
+  // replace them. The caller discards this snapshot if any legacy path wins.
+  if (iterative && sync_matches >= kOsdMinSyncMatches) {
+    iterative->eligible = true;
+    if (iterative->candidate && optional_allowed()) {
+      *iterative->candidate = {tone_power, best_time, std::min(demodulation_limit, received_limit),
+                               frequency, offset, sync, linear_base};
+      iterative->captured = true;
+    }
+  }
+
 #if !defined(JS8CORE_DISABLE_SOFT_DEMAPPER)
   // Keep the established metrics and OSD ahead of this retry. Its evidence is
   // from the same capture, so run BP on it separately.
@@ -1297,7 +1331,8 @@ template <typename Mode>
 std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
                                              int size, EventEmitter emit,
                                              std::size_t& tracked_cancellations,
-                                             DecodeControl const& control, DeepSyncWindow* deferred) {
+                                             DecodeControl const& control, DeepSyncWindow* deferred,
+                                             IterativeWindow* iterative) {
   if (control.is_canceled()) return 0;
   int const pos = std::max(0, position);
   int const count = std::clamp(size, 0, Mode::nmax);
@@ -1362,14 +1397,21 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
       float offset = candidate.offset;
       int hard_errors = -1;
       float snr = 0.0f;
+      IterativeCandidate saved;
+      IterativeCapture capture{iterative && iterative->candidates.size() < kIterativeAttemptLimit
+                                   ? &saved : nullptr};
 
       auto result = attempt_decode(data.params.syncStats, subtract, frequency,
                                    offset, hard_errors, snr, rescue_budget, emit,
                                    SymbolTracking::Disabled, count, nullptr, &control, nullptr,
                                     data.params.coherent_likelihood,
                                     data.params.adaptive_sic ? &adaptive_budget : nullptr,
-                                    &retry_budget);
-      if (!result) continue;
+                                     &retry_budget, iterative ? &capture : nullptr);
+      if (!result) {
+        if (capture.captured) iterative->candidates.push_back(std::move(saved));
+        else if (capture.eligible && !control.is_canceled()) ++iterative->stats.budget_skipped;
+        continue;
+      }
       changed |= result->subtracted;
 
       int const rounded_snr = static_cast<int>(std::round(snr));
@@ -1482,6 +1524,100 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
 }
 
 template <typename Mode>
+std::size_t ChannelDecoder<Mode>::iterative_recovery(
+    dec_data const& data, IterativeWindow& window, std::span<events::Decoded const> established,
+    EventEmitter emit, DecodeControl const& control) {
+  auto& stats = window.stats;
+  std::vector<decoder::ReportedFrame> reported;
+  for (auto const& event : established)
+    if (event.mode == Mode::event_mode)
+      reported.push_back({event.frequency, event.xdt + Mode::start_seconds, {event.type, event.data}});
+
+  for (std::size_t i = 0; i < window.candidates.size(); ++i) {
+    if (control.is_canceled()) break;
+    if (!control.allow_optional()) {
+      stats.budget_skipped += window.candidates.size() - i;
+      break;
+    }
+    auto const& candidate = window.candidates[i];
+    auto const start = std::chrono::steady_clock::now();
+    auto const scores = decoder::soft_frame_scores(candidate.magnitudes, kCostas, candidate.start,
+        Mode::downsample_sps, candidate.available);
+
+    std::array<std::int8_t, kPayloadBits> payload{};
+    std::array<std::int8_t, kCodeLength> codeword{};
+    int iterations = 0;
+    int hard_errors = -1;
+    if (scores) {
+      ++stats.attempts;
+      hard_errors = decoder::belief_propagation({}, payload, codeword, 60, true,
+          nullptr, &control, &*scores, &iterations);
+    }
+    stats.iterations += iterations;
+    stats.elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    if (control.is_canceled()) {
+      ++stats.canceled;
+      break;
+    }
+    if (!control.allow_optional()) {
+      stats.budget_skipped += window.candidates.size() - i;
+      break;
+    }
+    if (!decoder::hard_errors_acceptable(2, hard_errors, candidate.sync) ||
+        std::none_of(codeword.begin(), codeword.end(), [](std::int8_t bit) { return bit != 0; }))
+      continue;
+    if (!decoder::crc_ok(payload)) {
+      ++stats.crc_failures;
+      continue;
+    }
+    Frame frame{(payload[72] << 2) | (payload[73] << 1) | payload[74],
+                decoder::decode_message(payload)};
+    if (!frame_readable(frame) ||
+        decoder::different_frame_near(reported, candidate.frequency, candidate.offset, frame) ||
+        std::any_of(reported.begin(), reported.end(),
+                    [&](auto const& prior) { return prior.frame == frame; }))
+      continue;
+
+    std::array<int, kChannelSymbols> tones{};
+    legacy_encode(frame.type, kCostas, frame.text.data(), tones.data());
+    float signal_power = 0.0f;
+    for (std::size_t symbol = 0; symbol < tones.size(); ++symbol) {
+      float const value = candidate.magnitudes[tones[symbol]][symbol];
+      signal_power += value * value;
+    }
+    float const snr = std::max(10.0f * std::log10(std::max(
+        signal_power / candidate.linear_base - 1.0f, 1.259e-10f)) - 32.0f, -60.0f);
+    if (control.is_canceled()) {
+      ++stats.canceled;
+      break;
+    }
+    if (!control.allow_optional()) {
+      stats.budget_skipped += window.candidates.size() - i;
+      break;
+    }
+    if (data.params.syncStats) {
+      events::SyncState sync_event;
+      sync_event.kind = events::SyncState::Kind::Decoded;
+      sync_event.mode = Mode::event_mode;
+      sync_event.frequency = candidate.frequency;
+      sync_event.dt = candidate.offset;
+      sync_event.sync.decoded = candidate.sync;
+      emit(sync_event);
+    }
+    events::Decoded event{data.params.utc, static_cast<int>(std::round(snr)),
+        candidate.offset - Mode::start_seconds, candidate.frequency, frame.text, frame.type,
+        1.0f - hard_errors / 60.0f, Mode::event_mode};
+    event.iterative_demapping_used = true;
+    ++stats.recoveries;
+    stats.recovery_iterations += iterations;
+    reported.push_back({candidate.frequency, candidate.offset, std::move(frame)});
+    emit(event);
+  }
+  return stats.recoveries;
+}
+
+template <typename Mode>
 std::size_t ChannelDecoder<Mode>::deep_sync(dec_data const& data, DeepSyncWindow& window,
                                             EventEmitter emit, DecodeControl const& control) {
   int const available = std::min(Mode::ds_fft_out, window.count / Mode::downsample_factor);
@@ -1568,7 +1704,12 @@ std::size_t decode_with_control(DecodeState const& state,
   static thread_local std::unique_ptr<ChannelDecoder<ProfileE>> decoder_e;
   static thread_local std::unique_ptr<ChannelDecoder<ProfileI>> decoder_i;
 
+  std::vector<events::Decoded> established;
+  bool const iterative_enabled = state.params.iterative_demapping;
   auto emit = [&](events::Variant const& event) {
+    if (iterative_enabled)
+      if (auto const* frame = std::get_if<events::Decoded>(&event); frame && !frame->iterative_demapping_used)
+        established.push_back(*frame);
     if (emit_fn) emit_fn(event);
   };
 
@@ -1586,34 +1727,42 @@ std::size_t decode_with_control(DecodeState const& state,
     };
   }
 
-  auto run = [&](auto& decoder, int position, int size, DeepSyncWindow& deferred) {
+  auto run = [&](auto& decoder, int position, int size, DeepSyncWindow& deferred,
+                 IterativeWindow& iterative) {
     using Decoder =
         typename std::remove_reference_t<decltype(decoder)>::element_type;
     if (!decoder) decoder = std::make_unique<Decoder>();
     return (*decoder)(state, position, size, emit, tracked_cancellations, control,
-                      state.params.deep_sync ? &deferred : nullptr);
+                       state.params.deep_sync ? &deferred : nullptr,
+                       iterative_enabled ? &iterative : nullptr);
   };
 
   int const submodes = state.params.nsubmodes;
   std::size_t total = 0;
   DeepSyncWindow deep_a, deep_b, deep_c, deep_e, deep_i;
+  std::array<IterativeWindow, 5> iterative;
+  iterative[0].stats.mode = ProfileA::event_mode;
+  iterative[1].stats.mode = ProfileB::event_mode;
+  iterative[2].stats.mode = ProfileC::event_mode;
+  iterative[3].stats.mode = ProfileE::event_mode;
+  iterative[4].stats.mode = ProfileI::event_mode;
 
   emit(events::DecodeStarted{submodes});
 
   if ((submodes & (1 << ProfileI::bit_index)) != 0) {
-    total += run(decoder_i, state.params.kposI, state.params.kszI, deep_i);
+    total += run(decoder_i, state.params.kposI, state.params.kszI, deep_i, iterative[4]);
   }
   if ((submodes & (1 << ProfileE::bit_index)) != 0) {
-    total += run(decoder_e, state.params.kposE, state.params.kszE, deep_e);
+    total += run(decoder_e, state.params.kposE, state.params.kszE, deep_e, iterative[3]);
   }
   if ((submodes & (1 << ProfileC::bit_index)) != 0) {
-    total += run(decoder_c, state.params.kposC, state.params.kszC, deep_c);
+    total += run(decoder_c, state.params.kposC, state.params.kszC, deep_c, iterative[2]);
   }
   if ((submodes & (1 << ProfileB::bit_index)) != 0) {
-    total += run(decoder_b, state.params.kposB, state.params.kszB, deep_b);
+    total += run(decoder_b, state.params.kposB, state.params.kszB, deep_b, iterative[1]);
   }
   if ((submodes & (1 << ProfileA::bit_index)) != 0) {
-    total += run(decoder_a, state.params.kposA, state.params.kszA, deep_a);
+    total += run(decoder_a, state.params.kposA, state.params.kszA, deep_a, iterative[0]);
   }
 
   // Optional deep acquisition gets only the time left after every established
@@ -1629,8 +1778,23 @@ std::size_t decode_with_control(DecodeState const& state,
     finish(decoder_a, deep_a);
   }
 
+  if (iterative_enabled) {
+    auto finish = [&](auto& decoder, IterativeWindow& window) {
+      if (!window.candidates.empty())
+        total += decoder->iterative_recovery(state, window, established, emit, control);
+    };
+    finish(decoder_i, iterative[4]);
+    finish(decoder_e, iterative[3]);
+    finish(decoder_c, iterative[2]);
+    finish(decoder_b, iterative[1]);
+    finish(decoder_a, iterative[0]);
+  }
   control.is_canceled();
-  emit(events::DecodeFinished{total, tracked_cancellations, skipped, canceled});
+  events::DecodeFinished finished{total, tracked_cancellations, skipped, canceled};
+  if (iterative_enabled)
+    for (std::size_t i = 0; i < iterative.size(); ++i)
+      finished.iterative_demapping[i] = iterative[i].stats;
+  emit(finished);
   return total;
 }
 

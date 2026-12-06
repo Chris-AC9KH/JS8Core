@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -66,6 +67,19 @@ struct Decoded {
   bool tracking_used = false;
   // This new CRC result was obtained on the optional tracked-cancellation residual.
   bool after_tracked_sic = false;
+  bool iterative_demapping_used = false;
+};
+
+struct IterativeDemappingStats {
+  int mode = -1;
+  std::size_t attempts = 0;
+  std::size_t recoveries = 0; // Unique frames reported only by this path.
+  std::size_t crc_failures = 0;
+  std::size_t iterations = 0; // Total completed feedback rounds.
+  std::size_t recovery_iterations = 0; // Rounds on the reported recoveries.
+  std::uint64_t elapsed_us = 0; // Score estimation and iterative BP wall time.
+  std::size_t budget_skipped = 0; // Attempt limit or optional deadline.
+  std::size_t canceled = 0; // Work interrupted by cancellation.
 };
 
 // Summary emitted after a decode pass.
@@ -75,6 +89,7 @@ struct DecodeFinished {
   std::size_t tracked_cancellations = 0;
   bool optional_work_skipped = false;
   bool canceled = false;
+  std::array<IterativeDemappingStats, 5> iterative_demapping{};
 };
 
 // A UI-oriented spectrum snapshot.
@@ -114,6 +129,8 @@ struct EngineConfig {
   bool adaptive_whitening = true;
   // Retry coherent decoding with a pilot-validated carrier drift estimate.
   bool quadratic_phase = true;
+  // Budgeted report-only LDPC recovery using per-tone likelihoods.
+  bool iterative_demapping = true;
 };
 
 // Request to encode and transmit a user message.

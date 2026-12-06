@@ -50,6 +50,8 @@ struct DecodeParams {
   bool adaptive_whitening = true;
   // Retry coherent decoding with a pilot-validated carrier drift estimate.
   bool quadratic_phase = true;
+  // Budgeted report-only LDPC recovery using per-tone likelihoods.
+  bool iterative_demapping = true;
 };
 
 struct DecodeState {

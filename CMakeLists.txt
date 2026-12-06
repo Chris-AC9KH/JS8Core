@@ -173,6 +173,10 @@ target_link_libraries(js8core-soft-likelihood-test PRIVATE js8core)
 
 add_executable(js8core-soft-likelihood-benchmark EXCLUDE_FROM_ALL tools/soft_likelihood_benchmark.cpp)
 target_link_libraries(js8core-soft-likelihood-benchmark PRIVATE js8core)
+
+add_executable(js8core-iterative-demapping-test EXCLUDE_FROM_ALL tools/iterative_demapping_test.cpp)
+target_include_directories(js8core-iterative-demapping-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(js8core-iterative-demapping-test PRIVATE js8core)
 add_executable(js8core-coherent-likelihood-test EXCLUDE_FROM_ALL tools/coherent_likelihood_test.cpp)
 target_include_directories(js8core-coherent-likelihood-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(js8core-coherent-likelihood-test PRIVATE
@@ -233,6 +237,7 @@ if(BUILD_TESTING)
   add_test(NAME js8core-clock-math COMMAND js8core-clock-math-test)
   add_test(NAME js8core-decoder-roundtrip COMMAND js8core-decoder-roundtrip-test)
   add_test(NAME js8core-soft-likelihood COMMAND js8core-soft-likelihood-test)
+  add_test(NAME js8core-iterative-demapping COMMAND js8core-iterative-demapping-test)
   add_test(NAME js8core-coherent-costas COMMAND js8core-coherent-costas-test)
   add_test(NAME js8core-coherent-likelihood COMMAND js8core-coherent-likelihood-test)
   add_test(NAME js8core-near-miss COMMAND js8core-near-miss-test)

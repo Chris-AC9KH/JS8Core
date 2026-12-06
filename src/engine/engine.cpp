@@ -209,6 +209,7 @@ class Js8EngineImpl final : public Js8Engine {
     ring_.params.ldpc_rescue = config_.ldpc_rescue;
     ring_.params.aided_redemodulation = config_.aided_redemodulation;
     ring_.params.adaptive_whitening = config_.adaptive_whitening;
+    ring_.params.iterative_demapping = config_.iterative_demapping;
     ring_.params.quadratic_phase = config_.quadratic_phase;
 
     align_ring(aligned_now());
