@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <mutex>
 #include <vector>
@@ -61,6 +62,14 @@ struct DecodeParams {
   int secondary_candidate_limit = 8;
   // Joint suppression radius, in symbols, clamped to [0.25, 1.5].
   float candidate_timing_radius = 0.5f;
+  // Speed-dependent ordinary SIC subtraction filter length: the larger of
+  // the fixed floor and the symbol-duration multiplier times the mode's
+  // symbol samples. Set to false to preserve the fixed 1400-tap filter.
+  bool speed_dependent_sic_filter = true;
+  // Symbol-duration multiplier for the enabled policy. Zero, negative, or
+  // non-finite values select the 3.0 policy default. Benchmarks override it
+  // at runtime without recompilation.
+  float sic_filter_symbol_multiplier = 0.0f;
 };
 
 struct DecodeState {
@@ -69,6 +78,13 @@ struct DecodeState {
   // Clock correction captured with this decode snapshot. The established
   // field name is retained for adapter and API compatibility.
   std::int64_t drift_ms_at_capture = 0;
+  // Optional observation hook for deterministic tests and diagnostics: each
+  // non-null entry receives a copy of the final residual audio window
+  // (decode window only, after ordinary subtraction and tracked SIC) produced
+  // by the corresponding submode decoder. Entries are indexed in protocol
+  // slot order (A, B, C, E, I). Null entries preserve existing behavior with
+  // no overhead.
+  std::array<std::vector<float>*, 5> residual_out{};
 };
 
 struct SpectrumState {

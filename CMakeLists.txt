@@ -184,6 +184,18 @@ add_executable(js8core-candidate-acquisition-test EXCLUDE_FROM_ALL tools/candida
 target_include_directories(js8core-candidate-acquisition-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(js8core-candidate-acquisition-test PRIVATE js8core)
 
+add_executable(js8core-sic-filter-test EXCLUDE_FROM_ALL tools/sic_filter_test.cpp)
+target_compile_features(js8core-sic-filter-test PRIVATE cxx_std_20)
+target_include_directories(js8core-sic-filter-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(js8core-sic-filter-test PRIVATE js8core)
+
+# Filter-length benchmark; driven by tools/sweep_sic_filter.py rather than CTest
+# so it stays out of the default build and the regression suite.
+add_executable(js8core-sic-filter-benchmark EXCLUDE_FROM_ALL tools/sic_filter_baseline.cpp)
+target_compile_features(js8core-sic-filter-benchmark PRIVATE cxx_std_20)
+target_include_directories(js8core-sic-filter-benchmark PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(js8core-sic-filter-benchmark PRIVATE js8core)
+
 add_executable(js8core-iterative-demapping-test EXCLUDE_FROM_ALL tools/iterative_demapping_test.cpp)
 target_include_directories(js8core-iterative-demapping-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(js8core-iterative-demapping-test PRIVATE js8core)
@@ -251,6 +263,7 @@ if(BUILD_TESTING)
   add_test(NAME js8core-decoder-roundtrip COMMAND js8core-decoder-roundtrip-test)
   add_test(NAME js8core-demodulation-window COMMAND js8core-demodulation-window-test)
   add_test(NAME js8core-candidate-acquisition COMMAND js8core-candidate-acquisition-test)
+  add_test(NAME js8core-sic-filter COMMAND js8core-sic-filter-test)
   add_test(NAME js8core-soft-likelihood COMMAND js8core-soft-likelihood-test)
   add_test(NAME js8core-iterative-demapping COMMAND js8core-iterative-demapping-test)
   add_test(NAME js8core-ldpc-damping COMMAND js8core-ldpc-damping-test)

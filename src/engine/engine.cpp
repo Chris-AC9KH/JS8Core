@@ -201,6 +201,13 @@ class Js8EngineImpl final : public Js8Engine {
         config_.ldpc_damping >= 1.0f) {
       config_.ldpc_damping = 0.0f;
     }
+    // Zero selects the policy default; anything outside [0, 8] is rejected
+    // rather than silently clamped, matching the damping validation style.
+    if (!std::isfinite(config_.sic_filter_symbol_multiplier) ||
+        config_.sic_filter_symbol_multiplier < 0.0f ||
+        config_.sic_filter_symbol_multiplier > 8.0f) {
+      config_.sic_filter_symbol_multiplier = 0.0f;
+    }
     ring_.samples.resize(kRingFrames);
     ring_.params.nfa = 200;
     ring_.params.nfb = 2500;
@@ -219,6 +226,8 @@ class Js8EngineImpl final : public Js8Engine {
     ring_.params.time_aware_candidate_suppression = config_.time_aware_candidate_suppression;
     ring_.params.secondary_candidate_limit = config_.secondary_candidate_limit;
     ring_.params.candidate_timing_radius = config_.candidate_timing_radius;
+    ring_.params.speed_dependent_sic_filter = config_.speed_dependent_sic_filter;
+    ring_.params.sic_filter_symbol_multiplier = config_.sic_filter_symbol_multiplier;
     ring_.params.quadratic_phase = config_.quadratic_phase;
 
     align_ring(aligned_now());

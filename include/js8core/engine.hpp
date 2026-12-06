@@ -96,6 +96,20 @@ struct CandidateAcquisitionStats {
   std::uint64_t elapsed_us = 0;
 };
 
+// Ordinary SIC subtraction filtering for one submode. Counters only: energy
+// and cancellation-depth measurements belong to test and benchmark tools,
+// which compare residuals against known synthetic ground truth.
+struct SicFilterStats {
+  int mode = -1;
+  // Selected subtraction filter length, in samples and milliseconds.
+  int filter_samples = 0;
+  float filter_ms = 0.0f;
+  std::size_t attempts = 0;   // Ordinary subtraction attempts.
+  std::size_t accepted = 0;   // Cancellations committed to the residual.
+  std::size_t rejected = 0;   // Attempts refused before touching audio.
+  std::uint64_t elapsed_us = 0;  // Subtraction wall time.
+};
+
 // Summary emitted after a decode pass.
 struct DecodeFinished {
   std::size_t decoded = 0;
@@ -106,6 +120,10 @@ struct DecodeFinished {
   std::array<IterativeDemappingStats, 5> iterative_demapping{};
   // Normal, Fast, Turbo, Slow, Ultra. Counts primary candidates across SIC passes.
   std::array<CandidateAcquisitionStats, 5> candidate_acquisition{};
+  // Normal, Fast, Turbo, Slow, Ultra. Ordinary subtraction filtering counts
+  // and the selected filter length. Slots whose submode did not run keep
+  // mode = -1 and zero counts.
+  std::array<SicFilterStats, 5> sic_filter{};
 };
 
 // A UI-oriented spectrum snapshot.
@@ -154,6 +172,13 @@ struct EngineConfig {
   bool time_aware_candidate_suppression = true;
   int secondary_candidate_limit = 8;
   float candidate_timing_radius = 0.5f;
+  // Speed-dependent ordinary SIC subtraction filter length (floor vs.
+  // symbol-duration multiplier times the mode's symbol samples). Set to false
+  // to preserve the fixed 1400-tap filter.
+  bool speed_dependent_sic_filter = true;
+  // Symbol-duration multiplier for the enabled policy. Invalid values select
+  // the 3.0 policy default. Benchmarks override it at runtime.
+  float sic_filter_symbol_multiplier = 0.0f;
 };
 
 // Request to encode and transmit a user message.

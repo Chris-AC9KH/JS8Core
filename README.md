@@ -228,6 +228,21 @@ ordinary subtraction. Set
 `EngineConfig::adaptive_sic` (or `DecodeParams::adaptive_sic` for direct decoding)
 to `false` to opt out. This setting is independent of tracked cancellation.
 
+## Speed-dependent SIC subtraction filter
+
+Ordinary reconstructed-signal subtraction uses a speed-dependent
+amplitude-estimation filter by default (`EngineConfig::speed_dependent_sic_filter`
+and `DecodeParams::speed_dependent_sic_filter` default to `true`), with a
+per-submode length of `max(1400, multiplier × symbol samples)`, where the
+multiplier defaults to three symbol durations and
+`EngineConfig::sic_filter_symbol_multiplier` overrides it. Set
+`speed_dependent_sic_filter` to `false` to preserve the fixed 1400-tap filter.
+Only ordinary subtraction is affected; adaptive and tracked cancellation are
+unchanged. See
+[speed-dependent SIC filter validation](docs/sic-filter-length-validation.md)
+for the filter construction, deterministic cancellation and rescue fixtures,
+the submode sweep, per-submode recommendations, and remaining limitations.
+
 ## LDPC near-miss recovery
 
 Two budgeted retries are enabled by default after the ordinary decode passes and

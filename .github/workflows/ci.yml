@@ -33,7 +33,7 @@ jobs:
           js8core-tracking-waveform-test js8core-tracking-baseline
           js8core-soft-likelihood-test js8core-iterative-demapping-test js8core-coherent-costas-test js8core-coherent-likelihood-test js8core-near-miss-test
           js8core-symbol-tracking-test js8core-demodulation-window-test js8core-ldpc-damping-test
-          js8core-candidate-acquisition-test
+          js8core-candidate-acquisition-test js8core-sic-filter-test
           js8core-tracked-extraction-test
           js8core-tracked-reference-test
           js8core-engine-tracking-test js8core-decode-control-test

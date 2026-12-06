@@ -25,7 +25,9 @@ inline constexpr int kChannelSymbols = 79;   // sync + data
 inline constexpr int kFrameCharacters = 12;  // six-bit words in a frame
 inline constexpr int kStepsPerSymbol = 4;    // quarter-symbol spectra
 inline constexpr int kOversample = 2;        // FFT span per symbol
-inline constexpr int kFilterLength = 1400;   // subtraction filter taps
+inline constexpr int kFilterLength = 1400;   // default subtraction filter taps;
+                                             // also the speed-dependent policy floor
+inline constexpr float kDefaultSicFilterSymbols = 3.0f;  // policy symbol durations
 inline constexpr int kToneRows = 8;          // candidate tone bins
 inline constexpr int kComplexCapacity = 3200;
 inline constexpr float kMinSync = 1.5f;

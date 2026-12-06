@@ -209,6 +209,8 @@ class ChannelDecoder {
       std::span<events::Decoded const> established, EventEmitter emit, DecodeControl const& control);
   std::size_t recover_acquisition(dec_data const& data, AcquisitionWindow& window,
       std::span<events::Decoded const> established, EventEmitter emit, DecodeControl const& control);
+  // Ordinary SIC subtraction counters for the most recent decode.
+  events::SicFilterStats const& sic_stats() const { return sic_stats_; }
 
  private:
   using Spectrum = std::array<std::complex<float>, Mode::fft_span / 2 + 1>;
@@ -219,7 +221,8 @@ class ChannelDecoder {
   void initialize();
   void build_window();
   void build_sync_waveforms();
-  void build_subtraction_filter();
+  void build_subtraction_filter(int length);
+  int sic_filter_samples(DecodeParams const& params) const;
 
   // --- Signal conditioning --------------------------------------------------
 
@@ -271,6 +274,10 @@ class ChannelDecoder {
   alignas(64) std::array<std::complex<float>, Mode::downsample_sps> symbol_fft_{};
   alignas(64) std::array<std::complex<float>, Mode::nmax> subtract_filter_{};
   alignas(64) std::array<std::complex<float>, Mode::nmax> subtract_work_{};
+  // Length currently built into subtract_filter_; zero before the first build.
+  int subtract_filter_samples_ = 0;
+  // Ordinary subtraction counters for the current decode.
+  events::SicFilterStats sic_stats_;
   alignas(64) std::array<std::complex<float>, Mode::ds_fft_span / 2 + 1> baseband_spectrum_{};
   alignas(64) std::array<std::complex<float>, Mode::fft_span / 2 + 1> spectrum_{};
   alignas(64) std::array<std::complex<float>, kComplexCapacity> channel_{};
@@ -325,7 +332,8 @@ void ChannelDecoder<Mode>::initialize() {
   baseband_input_.assign(Mode::ds_fft_span, 0.0f);
   build_window();
   build_sync_waveforms();
-  build_subtraction_filter();
+  build_subtraction_filter(kFilterLength);
+  subtract_filter_samples_ = kFilterLength;
 }
 
 template <typename Mode>
@@ -368,18 +376,20 @@ void ChannelDecoder<Mode>::build_sync_waveforms() {
 }
 
 template <typename Mode>
-void ChannelDecoder<Mode>::build_subtraction_filter() {
-  constexpr int radius = kFilterLength / 2;
+void ChannelDecoder<Mode>::build_subtraction_filter(int length) {
   const float pi = 4.0f * std::atan(1.0f);
+  const int radius = length / 2;
 
   // A periodic FFT filter is indexed by signed time delay modulo N. Lags
   // below zero belong at the *end* of the N-point array, not after the
-  // positive taps. Otherwise the filter has a spurious ~700-sample delay,
-  // which ruins phase-aware subtraction of overlapping signals.
+  // positive taps. Otherwise the filter carries a spurious half-length
+  // group delay, which ruins phase-aware subtraction of overlapping signals.
+  // The symmetric placement is identical for even and odd lengths, so no
+  // centering correction is needed.
   subtract_filter_.fill(kZero);
   float tap_sum = 0.0f;
   for (int lag = -radius; lag <= radius; ++lag) {
-    const float amplitude = std::cos(pi * lag / kFilterLength);
+    const float amplitude = std::cos(pi * lag / static_cast<float>(length));
     const float weight = amplitude * amplitude;
     tap_sum += weight;
     const auto sample = static_cast<std::size_t>(
@@ -395,6 +405,23 @@ void ChannelDecoder<Mode>::build_subtraction_filter() {
                         stride_t{kComplexStride}, stride_t{kComplexStride},
                         shape_t{0}, true, subtract_filter_.data(),
                         subtract_filter_.data(), 1.0f / Mode::nmax, 1);
+}
+
+// Submode-dependent ordinary subtraction filter policy. The disabled path
+// keeps the established fixed-length filter exactly. The enabled policy takes
+// the larger of the fixed floor and the symbol-duration multiplier times the
+// mode's actual symbol length at the subtraction sample rate, so each
+// submode's filter spans the same number of symbol durations.
+template <typename Mode>
+int ChannelDecoder<Mode>::sic_filter_samples(DecodeParams const& params) const {
+  if (!params.speed_dependent_sic_filter) return kFilterLength;
+  float multiplier = params.sic_filter_symbol_multiplier;
+  if (!std::isfinite(multiplier) || multiplier <= 0.0f) multiplier = kDefaultSicFilterSymbols;
+  int const samples =
+      static_cast<int>(std::lround(multiplier * static_cast<float>(Mode::nsps)));
+  // The floor keeps short-symbol modes on the established filter, and the
+  // ceiling keeps the periodic filter inside the circular convolution buffer.
+  return std::clamp(samples, kFilterLength, Mode::nmax);
 }
 
 // ---------------------------------------------------------------------------
@@ -1388,12 +1415,23 @@ bool ChannelDecoder<Mode>::subtract_reference(
     std::vector<std::complex<float>> const& reference, int start,
     std::array<int, kChannelSymbols> const& tones, decoder::TrackedTrajectory const& seed,
     int received_samples, int* adaptive_budget, DecodeControl const* control) {
+  ++sic_stats_.attempts;
   auto const received = std::span<float const>(samples_).first(received_samples);
   std::size_t const reference_start =
       start < 0 ? static_cast<std::size_t>(-start) : 0;
   std::size_t const signal_start = start > 0 ? static_cast<std::size_t>(start) : 0;
 
-  if (reference_start >= reference.size() || signal_start >= received.size()) return false;
+  if (reference_start >= reference.size() || signal_start >= received.size()) {
+    ++sic_stats_.rejected;
+    return false;
+  }
+
+  auto const started = std::chrono::steady_clock::now();
+  auto const commit = [&] {
+    ++sic_stats_.accepted;
+    sic_stats_.elapsed_us += std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - started).count();
+  };
 
   std::size_t const count =
       std::min(reference.size() - reference_start, received.size() - signal_start);
@@ -1443,16 +1481,19 @@ bool ChannelDecoder<Mode>::subtract_reference(
         if (decoder::improves_cancellation(received, baseline, adaptive, control)) {
           std::copy(adaptive.residual.begin(), adaptive.residual.end(), samples_.begin());
           invalidate_transforms();
+          commit();
           return true;
         }
       }
     }
     std::copy(fixed.begin(), fixed.end(), samples_.begin() + signal_start);
     invalidate_transforms();
+    commit();
     return true;
   }
   for (std::size_t i = 0; i < count; ++i) samples_[signal_start + i] = fixed_sample(i);
   invalidate_transforms();
+  commit();
   return true;
 }
 
@@ -1467,6 +1508,20 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
                                              DecodeControl const& control, DeepSyncWindow* deferred,
                                              IterativeWindow* iterative,
                                              AcquisitionWindow* acquisition) {
+  // Ordinary subtraction filtering for this decode. The cached filter is
+  // rebuilt only when the selected policy length changes; disabled decoding
+  // keeps the established fixed-length filter exactly.
+  int const filter_length = sic_filter_samples(data.params);
+  if (filter_length != subtract_filter_samples_) {
+    build_subtraction_filter(filter_length);
+    subtract_filter_samples_ = filter_length;
+  }
+  sic_stats_ = events::SicFilterStats{};
+  sic_stats_.mode = Mode::event_mode;
+  sic_stats_.filter_samples = filter_length;
+  sic_stats_.filter_ms = 1000.0f * static_cast<float>(filter_length) /
+                           static_cast<float>(kJs8RxSampleRate);
+
   if (control.is_canceled()) return 0;
   int const pos = std::max(0, position);
   int const count = std::clamp(size, 0, Mode::nmax);
@@ -1669,6 +1724,10 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
 
   auto const decoded_count = decoded.size();
   if (deferred && !control.is_canceled()) *deferred = {count, std::move(decoded)};
+  // Optional observation hook: publish the final residual window for tests
+  // and diagnostics. Null hooks keep the existing behavior with no overhead.
+  if (auto* residual = data.residual_out[static_cast<std::size_t>(Mode::bit_index)])
+    *residual = std::vector<float>(samples_.begin(), samples_.begin() + count);
   return decoded_count;
 }
 
@@ -2016,6 +2075,19 @@ std::size_t decode_with_control(DecodeState const& state,
       finished.iterative_demapping[i] = iterative[i].stats;
   for (std::size_t i = 0; i < acquisition.size(); ++i)
     finished.candidate_acquisition[i] = acquisition[i].stats;
+  // Ordinary subtraction counters live in the persistent per-submode
+  // decoders. Only submodes selected for this decode publish counters, so a
+  // decoder reused from an earlier decode does not leak stale stats into a
+  // slot that did not run (those keep mode = -1 and zero counts).
+  auto collect_sic = [&](auto& decoder, std::size_t i, int bit) {
+    if (decoder && (submodes & (1 << bit)) != 0)
+      finished.sic_filter[i] = decoder->sic_stats();
+  };
+  collect_sic(decoder_a, 0, ProfileA::bit_index);
+  collect_sic(decoder_b, 1, ProfileB::bit_index);
+  collect_sic(decoder_c, 2, ProfileC::bit_index);
+  collect_sic(decoder_e, 3, ProfileE::bit_index);
+  collect_sic(decoder_i, 4, ProfileI::bit_index);
   emit(finished);
   return total;
 }
