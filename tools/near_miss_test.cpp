@@ -153,7 +153,9 @@ int main() {
   faded.params.ldpc_rescue = false;
   check(decode(faded).frames.empty(), "ordinary attempts including OSD miss the faded waveform");
 #endif
-  auto state = fixture(137, 1510, 2000.0, 0.8);
+  // Keep this fixture specific to data-aided redemodulation. The extended
+  // ordinary window already recovers the previous noise realization.
+  auto state = fixture(139, 1510, 2000.0, 0.8);
   auto const aided = decode(state);
   check(recovered(aided), "default re-demodulation recovers the drifting waveform");
   if (recovered(aided)) {

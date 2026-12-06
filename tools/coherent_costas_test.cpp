@@ -102,7 +102,7 @@ DecodeState late_turbo_window() {
   return turbo_window(std::move(samples), 1400, 1900);
 }
 
-DecodeState weak_pilot_window() {
+DecodeState weak_pilot_window(bool include_ordinary = false) {
   constexpr int start = 1350, sps = 384;
   test::TrackingSignal signal;
   signal.symbol_seconds = sps / 12000.0;
@@ -121,6 +121,16 @@ DecodeState weak_pilot_window() {
     int const value = symbol >= 0 && symbol < 79 && symbol % 36 < 7
         ? samples[i] * 1050 / 4500 : samples[i];
     samples[i] = static_cast<std::int16_t>(value + (static_cast<int>(noise() >> 16) - 32768) / 5);
+  }
+  if (include_ordinary) {
+    signal.start_seconds = 0.112;
+    signal.base_hz = 1800.0;
+    legacy_encode(2, protocol::costas(protocol::CostasType::Modified),
+                  "HELLO-WORLD-", signal.tones.data());
+    auto const ordinary = test::render_tracking_audio(
+        std::array{test::TrackingWaveform(signal)}, 12000, static_cast<int>(samples.size()));
+    for (std::size_t i = 0; i < samples.size(); ++i) samples[i] += ordinary[i];
+    return turbo_window(std::move(samples), 1410, 1840);
   }
   return turbo_window(std::move(samples), 1410, 1590);
 }
@@ -287,14 +297,32 @@ int main() {
         !CoherentCostasReference::make(129, costas) &&
         !CoherentCostasReference::make(sps, invalid_pattern), "invalid references are rejected");
 
-  auto window = late_turbo_window();
+  auto late = late_turbo_window();
+  late.params.deep_sync = false;
+  late.params.coherent_likelihood = false;
+  late.params.adaptive_sic = false;
+  late.params.ldpc_rescue = false;
+  late.params.aided_redemodulation = false;
+  late.params.adaptive_whitening = false;
+  late.params.quadratic_phase = false;
+  late.params.iterative_demapping = false;
+  DecodeControl deny;
+  deny.optional_allowed = [] { return false; };
+  auto const extended = decode(late, deny);
+  check(extended.frames.size() == 2 && std::any_of(
+        extended.frames.begin(), extended.frames.end(), [](auto const& frame) {
+          return frame.data == "Ux2zqX++++++" && frame.type == 4 &&
+              std::abs(frame.frequency - 1506.0f) < 5.0f && std::abs(frame.xdt - 1.13f) < 0.004f;
+        }), "ordinary decoding recovers the delayed frame without optional work");
+
+  auto window = weak_pilot_window(true);
   auto const deep = decode(window);
   window.params.deep_sync = false;
   auto const ordinary = decode(window);
   auto const recovered = [](DecodeRun const& run) {
     return run.frames.size() == 2 && run.frames.back().data == "Ux2zqX++++++" &&
         run.frames.back().type == 4 && std::abs(run.frames.back().frequency - 1506.0f) < 1.0f &&
-        std::abs(run.frames.back().xdt - 1.13f) < 0.004f &&
+        std::abs(run.frames.back().xdt - 0.0125f) < 0.006f &&
         !run.frames.back().tracking_used && !run.frames.back().after_tracked_sic &&
         run.summary.decoded == 2 && run.summary.tracked_cancellations == 0;
   };
@@ -305,8 +333,6 @@ int main() {
         ordinary.frames.size() == 1 && deep.frames.front().frequency == ordinary.frames.front().frequency &&
         deep.frames.front().quality == ordinary.frames.front().quality,
         "deep sync appends the late frame without replacing ordinary results");
-  DecodeControl deny;
-  deny.optional_allowed = [] { return false; };
   auto const denied = decode(window, deny);
   check(denied.frames.size() == 1 && denied.frames.front().data == "HELLO-WORLD-" &&
         denied.summary.optional_work_skipped && !denied.summary.canceled,
@@ -332,9 +358,11 @@ int main() {
   // The bytes straddle the end of the receive ring, but cover the same window.
   window.params.kposI = 719000;
   std::rotate(window.samples.begin(), window.samples.begin() + 1000, window.samples.end());
-  check(recovered(decode(window)), "a wrapped window recovers the same late frame");
-  window.params.kszI = 384 * 42;
-  auto const clipped = decode(window);
+  check(recovered(decode(window)), "a wrapped window recovers the same weak-pilot frame");
+  late.params.kposI = 719000;
+  std::rotate(late.samples.begin(), late.samples.begin() + 1000, late.samples.end());
+  late.params.kszI = 384 * 42;
+  auto const clipped = decode(late);
   check(std::none_of(clipped.frames.begin(), clipped.frames.end(), [](auto const& frame) {
           return frame.data == "Ux2zqX++++++";
         }), "a short capture cannot manufacture the late decode from padding");

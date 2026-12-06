@@ -332,13 +332,22 @@ int main(int argc, char** argv) {
 
     // A_1_4 and A_2_5 are the same recording; JS8Core's last-try decoder
     // recovers one more frame than the pinned desktop decoder on each.
+    // The extended ordinary window also recovers a frame in A_2_9.
+    if (basename == "A_2_9.wav" &&
+        std::none_of(baseline.begin(), baseline.end(), [](auto const& frame) {
+          return frame.type == 3 && frame.data == "QB+p3UuGBfqK" &&
+              std::abs(frame.frequency - 591.75f) < 3.0f && std::abs(frame.xdt - 0.30f) < 0.05f;
+        })) {
+      std::fprintf(stderr, "%s: missing the extended-window reference frame\n", argv[arg]);
+      ++failures;
+    }
     struct Known {
       char const* name;
       int expected;
     };
     static constexpr std::array<Known, 9> kReference = {{
         {"A_1_4.wav", 5}, {"A_2_1.wav", 0}, {"A_2_3.wav", 3},
-        {"A_2_5.wav", 5}, {"A_2_6.wav", 4}, {"A_2_9.wav", 8},
+        {"A_2_5.wav", 5}, {"A_2_6.wav", 4}, {"A_2_9.wav", 9},
         {"A_3_3.wav", 3}, {"E_1_1.wav", 1}, {"E_2_1.wav", 1},
     }};
     for (auto const& known : kReference) {

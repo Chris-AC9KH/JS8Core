@@ -216,7 +216,7 @@ class ChannelDecoder {
 
   std::vector<Candidate> find_candidates(int low_hz, int high_hz,
       DecodeControl const* control, CandidateSearch search = CandidateSearch::Ordinary);
-  float alignment_score(int offset, float frequency_delta, int available = Mode::payload_samples);
+  float alignment_score(int offset, float frequency_delta, int available);
   // Frames reported so far in this period, for the last-try position check.
   std::vector<decoder::ReportedFrame> reported_;
   struct AttemptResult {
@@ -226,7 +226,7 @@ class ChannelDecoder {
   std::optional<AttemptResult> attempt_decode(
       bool sync_stats, bool subtract, float& frequency, float& offset,
       int& hard_errors, float& snr, int& rescue_budget, EventEmitter emit,
-      SymbolTracking tracking = SymbolTracking::Disabled, int received_samples = 0,
+      SymbolTracking tracking, int received_samples,
       std::optional<decoder::TrackedTrajectory>* trajectory = nullptr,
       DecodeControl const* control = nullptr, decoder::CoherentCostasPeak const* deep = nullptr,
       bool coherent_likelihood = false, int* adaptive_budget = nullptr,
@@ -237,7 +237,7 @@ class ChannelDecoder {
   std::vector<std::complex<float>> make_reference(std::array<int, kChannelSymbols> const& tones,
                                                   float frequency);
   bool subtract_reference(std::vector<std::complex<float>> const& reference,
-                          float offset, std::array<int, kChannelSymbols> const& tones,
+                          int start, std::array<int, kChannelSymbols> const& tones,
                           decoder::TrackedTrajectory const& seed, int received_samples,
                           int* adaptive_budget,
                           DecodeControl const* control);
@@ -715,6 +715,9 @@ auto ChannelDecoder<Mode>::attempt_decode(
   constexpr float frequency_resolution = 12000.0f / Mode::fft_span;
   constexpr float down_rate = 12000.0f / Mode::downsample_factor;
   constexpr float down_period = 1.0f / down_rate;
+  // The inverse FFT initializes its whole output, including the time
+  // corresponding to zero padding. Only the captured prefix is evidence.
+  int const received_limit = std::min(Mode::ds_fft_out, received_samples / Mode::downsample_factor);
 
   int const bin = static_cast<int>(std::round(frequency / frequency_resolution));
   float const linear_base =
@@ -737,7 +740,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
     float best_score = 0.0f;
     for (int candidate = origin - Mode::quarter_symbol;
          candidate <= origin + Mode::quarter_symbol; ++candidate) {
-      float const score = alignment_score(candidate, 0.0f);
+      float const score = alignment_score(candidate, 0.0f, received_limit);
       if (score > best_score) {
         best_score = score;
         best_time = candidate;
@@ -748,7 +751,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
     best_score = 0.0f;
     for (int step = -kFreqSearchSteps; step <= kFreqSearchSteps; ++step) {
       float const delta = step * 0.5f;
-      float const score = alignment_score(origin, delta);
+      float const score = alignment_score(origin, delta, received_limit);
       if (score > best_score) {
         best_score = score;
         best_delta = delta;
@@ -760,7 +763,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
     best_time = origin;
     for (int candidate = origin - Mode::quarter_symbol / 2;
          candidate <= origin + Mode::quarter_symbol / 2; ++candidate) {
-      float const score = alignment_score(candidate, best_delta);
+      float const score = alignment_score(candidate, best_delta, received_limit);
       if (score > best_retime) {
         best_retime = score;
         best_time = candidate;
@@ -768,42 +771,30 @@ auto ChannelDecoder<Mode>::attempt_decode(
     }
   }
   float const refined_offset = best_time * down_period;
-  int const origin = static_cast<int>(std::round(refined_offset * down_rate));
-  int const received_limit = std::min(Mode::ds_fft_out, received_samples / Mode::downsample_factor);
-  int const demodulation_limit = deep ? received_limit : Mode::payload_samples;
-  int rotation_limit = demodulation_limit;
-  constexpr int last_data_end = (kChannelSymbols - kSyncSymbols / 3) * Mode::downsample_sps;
+  bool const complete_frame = best_time >= 0 && best_time + Mode::payload_samples <= received_limit;
 #if !defined(JS8CORE_DISABLE_SOFT_DEMAPPER)
-  // The ordinary demodulator stops at a fixed buffer index. A frame starting
-  // later can still have a complete final Costas block in the received audio.
-  // Extend pilot observations only; recovering data beyond the ordinary
-  // demodulation window is left to deep sync or symbol tracking.
   std::optional<decoder::ToneObservations> observations;
   std::optional<decoder::DisturbanceModel> disturbance;
   std::optional<decoder::PilotChannel> affine_channel;
   bool const try_whitening = retry_budget && retry_budget->whitening > 0;
   bool const try_quadratic = retry_budget && retry_budget->quadratic > 0;
   if ((coherent_likelihood || try_whitening || try_quadratic) && (!control || control->allow_optional()) &&
-      (tracking != SymbolTracking::Disabled ||
-       (best_time >= 0 && best_time + last_data_end <= demodulation_limit &&
-        best_time + Mode::payload_samples <= received_limit))) {
+      (tracking != SymbolTracking::Disabled || complete_frame)) {
     observations.emplace();
-    if (tracking == SymbolTracking::Disabled)
-      rotation_limit = std::max(rotation_limit, best_time + Mode::payload_samples);
   }
 #endif
 
   float const phase_step = -best_delta * (kTau / down_rate);
   std::complex<float> const rotation_step = std::polar(1.0f, phase_step);
   std::complex<float> rotation{1.0f, 0.0f};
-  for (int i = 0; i < rotation_limit; ++i) {
+  for (int i = 0; i < received_limit; ++i) {
     rotation *= rotation_step;
     channel_[static_cast<std::size_t>(i)] *= rotation;
   }
 
   offset = refined_offset;
   frequency += best_delta;
-  float const sync = alignment_score(origin, 0.0f, demodulation_limit);
+  float const sync = alignment_score(best_time, 0.0f, received_limit);
 
   std::array<std::array<float, kChannelSymbols>, kToneRows> tone_power{};
   auto transform_symbol = [&] {
@@ -820,13 +811,10 @@ auto ChannelDecoder<Mode>::attempt_decode(
   std::vector<std::complex<float>> tracked_symbols;
   std::optional<decoder::TrackedTrajectory> fitted_trajectory;
   if (tracking != SymbolTracking::Disabled) {
-    // Re-extract the unmodified channel: the established path rotates only its
-    // legacy payload prefix. Tracking needs the full received frame and margins.
+    // Re-extract the unmodified channel for the tracking path's phase correction.
     extract_channel(acquisition_frequency);
-    int const available = std::clamp(received_samples / Mode::downsample_factor,
-                                     0, Mode::ds_fft_out);
-    std::vector<std::complex<float>> tracking_channel(channel_.begin(), channel_.begin() + available);
-    for (int i = 0; i < available; ++i)
+    std::vector<std::complex<float>> tracking_channel(channel_.begin(), channel_.begin() + received_limit);
+    for (int i = 0; i < received_limit; ++i)
       tracking_channel[static_cast<std::size_t>(i)] *=
           std::polar(1.0f, -kTau * best_delta * (i + 1) / down_rate);
     auto estimate = decoder::estimate_pilot_tracking(
@@ -852,20 +840,18 @@ auto ChannelDecoder<Mode>::attempt_decode(
     subtract = false;
   }
 
+  auto symbol_available = [&](int symbol) {
+    int const start = best_time + symbol * Mode::downsample_sps;
+    return !tracked_symbols.empty() || (start >= 0 && start + Mode::downsample_sps <= received_limit);
+  };
   for (int symbol = 0; symbol < kChannelSymbols; ++symbol) {
     if (!allowed()) return std::nullopt;
-    int const start = best_time + symbol * Mode::downsample_sps;
-    bool const legacy_symbol = !tracked_symbols.empty() ||
-        (start >= 0 && start + Mode::downsample_sps <= demodulation_limit);
-    bool demodulate = legacy_symbol;
-#if !defined(JS8CORE_DISABLE_SOFT_DEMAPPER)
-    demodulate |= observations.has_value();
-#endif
-    if (!demodulate) continue;
+    if (!symbol_available(symbol)) continue;
     if (!tracked_symbols.empty()) {
       auto const first = tracked_symbols.begin() + symbol * Mode::downsample_sps;
       std::copy_n(first, Mode::downsample_sps, symbol_fft_.begin());
     } else {
+      int const start = best_time + symbol * Mode::downsample_sps;
       std::copy(channel_.begin() + start,
                 channel_.begin() + start + Mode::downsample_sps,
                 symbol_fft_.begin());
@@ -879,7 +865,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
       std::copy_n(symbol_fft_.begin(), kToneRows, bins.begin());
     }
 #endif
-    if (legacy_symbol) store_magnitudes(symbol);
+    store_magnitudes(symbol);
   }
 
   int sync_matches = 0;
@@ -887,6 +873,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
     std::size_t const base = block * 36;
     for (std::size_t column = 0; column < 7; ++column) {
       std::size_t const position = base + column;
+      if (!symbol_available(static_cast<int>(position))) continue;
       int best_row = 0;
       for (int row = 1; row < kToneRows; ++row) {
         if (tone_power[static_cast<std::size_t>(row)][position] >
@@ -1004,7 +991,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
     if (cancel_signal && subtract && !deep) {
       decoder::TrackedTrajectory const seed{12000.0, Mode::nsps,
           static_cast<double>(best_time * Mode::downsample_factor), frequency};
-      subtracted = subtract_reference(make_reference(tones, frequency), refined_offset,
+      subtracted = subtract_reference(make_reference(tones, frequency), best_time * Mode::downsample_factor,
                                       tones, seed, received_samples, adaptive_budget, control);
     }
 
@@ -1078,7 +1065,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
     }
 
     if (pass == 2)
-      run_bp(pass_two_llrs(std::min(demodulation_limit, received_limit)), pass);
+      run_bp(pass_two_llrs(received_limit), pass);
     else if (pass == 5)
       run_bp(rescue_llr, pass, 150, false);
     else if (pass <= 5)
@@ -1115,7 +1102,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
   if (iterative && sync_matches >= kOsdMinSyncMatches) {
     iterative->eligible = true;
     if (iterative->candidate && optional_allowed()) {
-      *iterative->candidate = {tone_power, best_time, std::min(demodulation_limit, received_limit),
+      *iterative->candidate = {tone_power, best_time, received_limit,
                                frequency, offset, sync, linear_base};
       iterative->captured = true;
     }
@@ -1190,8 +1177,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
   }
 
   if (retry_budget->redemodulation <= 0 || near_miss.failed_checks > max_aided_checks ||
-      best_time < 0 || best_time + last_data_end > demodulation_limit ||
-      best_time + Mode::payload_samples > received_limit || !optional_allowed())
+      !complete_frame || !optional_allowed())
     return quadratic_retry();
   --retry_budget->redemodulation;
 
@@ -1254,18 +1240,18 @@ std::vector<std::complex<float>> ChannelDecoder<Mode>::make_reference(
 
 template <typename Mode>
 bool ChannelDecoder<Mode>::subtract_reference(
-    std::vector<std::complex<float>> const& reference, float offset,
+    std::vector<std::complex<float>> const& reference, int start,
     std::array<int, kChannelSymbols> const& tones, decoder::TrackedTrajectory const& seed,
     int received_samples, int* adaptive_budget, DecodeControl const* control) {
-  int const start = static_cast<int>(offset * 12000.0f);
+  auto const received = std::span<float const>(samples_).first(received_samples);
   std::size_t const reference_start =
       start < 0 ? static_cast<std::size_t>(-start) : 0;
   std::size_t const signal_start = start > 0 ? static_cast<std::size_t>(start) : 0;
 
-  if (reference_start >= reference.size() || signal_start >= samples_.size()) return false;
+  if (reference_start >= reference.size() || signal_start >= received.size()) return false;
 
   std::size_t const count =
-      std::min(reference.size() - reference_start, samples_.size() - signal_start);
+      std::min(reference.size() - reference_start, received.size() - signal_start);
 
   for (std::size_t i = 0; i < count; ++i) {
     subtract_work_[i] = samples_[signal_start + i] * std::conj(reference[reference_start + i]);
@@ -1295,7 +1281,6 @@ bool ChannelDecoder<Mode>::subtract_reference(
     return samples_[signal_start + i] -
         2.0f * std::real(subtract_work_[i] * reference[reference_start + i]);
   };
-  auto const received = std::span<float const>(samples_).first(received_samples);
   bool const complete = start >= 0 && signal_start + reference.size() <= received.size() &&
       seed.epoch_sample >= 0.0 && seed.epoch_sample + reference.size() <= received.size();
   if (complete && adaptive_budget && *adaptive_budget > 0 &&
