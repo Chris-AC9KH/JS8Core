@@ -223,7 +223,9 @@ class ChannelDecoder {
 
   // --- Signal conditioning --------------------------------------------------
 
+  void invalidate_transforms();
   void prepare_baseband();
+  bool prepare_coarse_spectra(DecodeControl const* control, bool optional);
   void extract_channel(float frequency);
   void compute_baseline(int first, int last);
   float evaluate_baseline(float x) const;
@@ -274,10 +276,13 @@ class ChannelDecoder {
   alignas(64) std::array<std::complex<float>, kComplexCapacity> channel_{};
   std::array<float, Mode::nmax> samples_{};
   std::vector<float> baseband_input_;
+  bool baseband_current_ = false;
 
   std::array<std::array<float, Mode::spectra>, Mode::nsps> spectra_{};
+  std::array<float, Mode::nsps> spectrum_power_sum_{};
   std::array<float, Mode::nsps> average_spectrum_{};
   std::array<float, Mode::fft_span> windowed_{};
+  bool coarse_spectra_current_ = false;
 
   // Baseline fit.
   using Points = Eigen::Matrix<double, 6, 2>;
@@ -397,7 +402,14 @@ void ChannelDecoder<Mode>::build_subtraction_filter() {
 // ---------------------------------------------------------------------------
 
 template <typename Mode>
+void ChannelDecoder<Mode>::invalidate_transforms() {
+  baseband_current_ = false;
+  coarse_spectra_current_ = false;
+}
+
+template <typename Mode>
 void ChannelDecoder<Mode>::prepare_baseband() {
+  if (baseband_current_) return;
   std::fill(baseband_input_.begin(), baseband_input_.end(), 0.0f);
   std::copy(samples_.begin(), samples_.end(), baseband_input_.begin());
 
@@ -405,6 +417,7 @@ void ChannelDecoder<Mode>::prepare_baseband() {
                         stride_t{kFloatStride}, stride_t{kComplexStride},
                         shape_t{0}, true, baseband_input_.data(),
                         baseband_spectrum_.data(), 1.0f, 1);
+  baseband_current_ = true;
 }
 
 template <typename Mode>
@@ -563,17 +576,15 @@ float ChannelDecoder<Mode>::alignment_score(int offset, float frequency_delta, i
 }
 
 template <typename Mode>
-std::vector<Candidate> ChannelDecoder<Mode>::find_candidates(int low_hz,
-    int high_hz, DecodeControl const* control, CandidateSearch search,
-    DecodeParams const* params, AcquisitionWindow* acquisition) {
-  bool const optional = search != CandidateSearch::Ordinary;
-  // Invalid or inverted bands must not reach the polynomial baseline fit or
-  // be turned into negative/huge vector allocation sizes.
-  if (low_hz >= high_hz || high_hz <= 0 || low_hz > 4910) return {};
-  average_spectrum_.fill(0.0f);
+bool ChannelDecoder<Mode>::prepare_coarse_spectra(DecodeControl const* control, bool optional) {
+  auto allowed = [&] {
+    return !control || (!control->is_canceled() && (!optional || control->allow_optional()));
+  };
+  if (coarse_spectra_current_) return allowed();
+  spectrum_power_sum_.fill(0.0f);
 
   for (int j = 0; j < Mode::spectra; ++j) {
-    if (control && (control->is_canceled() || (optional && !control->allow_optional()))) return {};
+    if (!allowed()) return false;
     int const start = j * Mode::time_step;
     int const stop = start + Mode::fft_span;
     if (stop > Mode::nmax) break;
@@ -591,9 +602,25 @@ std::vector<Candidate> ChannelDecoder<Mode>::find_candidates(int low_hz,
     for (int i = 0; i < Mode::nsps; ++i) {
       float const power = std::norm(spectrum_[static_cast<std::size_t>(i)]);
       spectra_[static_cast<std::size_t>(i)][static_cast<std::size_t>(j)] = power;
-      average_spectrum_[static_cast<std::size_t>(i)] += power;
+      spectrum_power_sum_[static_cast<std::size_t>(i)] += power;
     }
   }
+  coarse_spectra_current_ = true;
+  return true;
+}
+
+template <typename Mode>
+std::vector<Candidate> ChannelDecoder<Mode>::find_candidates(int low_hz,
+    int high_hz, DecodeControl const* control, CandidateSearch search,
+    DecodeParams const* params, AcquisitionWindow* acquisition) {
+  bool const optional = search != CandidateSearch::Ordinary;
+  // Invalid or inverted bands must not reach the polynomial baseline fit or
+  // be turned into negative/huge vector allocation sizes.
+  if (low_hz >= high_hz || high_hz <= 0 || low_hz > 4910) return {};
+  if (!prepare_coarse_spectra(control, optional)) return {};
+
+  // The fit overwrites its input and depends on the search band's endpoints.
+  average_spectrum_ = spectrum_power_sum_;
 
   int const requested_width = high_hz - low_hz;
   if (low_hz < 100) {
@@ -1415,14 +1442,17 @@ bool ChannelDecoder<Mode>::subtract_reference(
         std::copy(fixed.begin(), fixed.end(), baseline.begin() + signal_start);
         if (decoder::improves_cancellation(received, baseline, adaptive, control)) {
           std::copy(adaptive.residual.begin(), adaptive.residual.end(), samples_.begin());
+          invalidate_transforms();
           return true;
         }
       }
     }
     std::copy(fixed.begin(), fixed.end(), samples_.begin() + signal_start);
+    invalidate_transforms();
     return true;
   }
   for (std::size_t i = 0; i < count; ++i) samples_[signal_start + i] = fixed_sample(i);
+  invalidate_transforms();
   return true;
 }
 
@@ -1444,6 +1474,7 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
 
   if (data.params.syncStats) emit(events::SyncStart{pos, count});
 
+  invalidate_transforms();
   samples_.fill(0.0f);
 
   int const available = kJs8NtMax * kJs8RxSampleRate - pos;
@@ -1496,6 +1527,8 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
                 return std::tie(da, a.frequency) < std::tie(db, b.frequency);
               });
 
+    // Candidates in this pass share this spectrum even if subtraction
+    // invalidates it for the next pass.
     prepare_baseband();
 
     bool const subtract = pass < 3;
@@ -1622,6 +1655,7 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
             std::span<float const>(samples_.data(), static_cast<std::size_t>(count)), reference, Mode::nsps, &control);
         if (residual.residual.empty() || !control.allow_optional()) continue;
         std::copy(residual.residual.begin(), residual.residual.end(), samples_.begin());
+        invalidate_transforms();
         ++tracked_cancellations;
         changed = true;
       }
