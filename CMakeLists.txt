@@ -36,6 +36,7 @@ add_library(js8core STATIC
   src/placeholder.cpp
   src/engine/engine.cpp
   src/decoder/coherent_costas.cpp
+  src/decoder/full_rate_timing.cpp
   src/decoder/legacy_decoder.cpp
   src/decoder/ldpc.cpp
   src/decoder/soft_likelihood.cpp
@@ -189,12 +190,36 @@ target_compile_features(js8core-sic-filter-test PRIVATE cxx_std_20)
 target_include_directories(js8core-sic-filter-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(js8core-sic-filter-test PRIVATE js8core)
 
+add_executable(js8core-alternate-sic-test EXCLUDE_FROM_ALL tools/alternate_sic_test.cpp)
+target_compile_features(js8core-alternate-sic-test PRIVATE cxx_std_20)
+target_include_directories(js8core-alternate-sic-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(js8core-alternate-sic-test PRIVATE js8core)
+
+add_executable(js8core-full-rate-timing-test EXCLUDE_FROM_ALL tools/full_rate_timing_test.cpp)
+target_compile_features(js8core-full-rate-timing-test PRIVATE cxx_std_20)
+target_include_directories(js8core-full-rate-timing-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(js8core-full-rate-timing-test PRIVATE js8core)
+
+add_executable(js8core-sample-accurate-sic-test EXCLUDE_FROM_ALL
+  tools/sample_accurate_sic_test.cpp)
+target_compile_features(js8core-sample-accurate-sic-test PRIVATE cxx_std_20)
+target_include_directories(js8core-sample-accurate-sic-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(js8core-sample-accurate-sic-test PRIVATE js8core)
+
 # Filter-length benchmark; driven by tools/sweep_sic_filter.py rather than CTest
 # so it stays out of the default build and the regression suite.
 add_executable(js8core-sic-filter-benchmark EXCLUDE_FROM_ALL tools/sic_filter_baseline.cpp)
 target_compile_features(js8core-sic-filter-benchmark PRIVATE cxx_std_20)
 target_include_directories(js8core-sic-filter-benchmark PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(js8core-sic-filter-benchmark PRIVATE js8core)
+
+# Full-rate timing benchmark; driven by tools/sweep_sample_accurate_sic.py rather
+# than CTest so it stays out of the default build and the regression suite.
+add_executable(js8core-sample-accurate-sic-benchmark EXCLUDE_FROM_ALL
+  tools/sample_accurate_sic_benchmark.cpp)
+target_compile_features(js8core-sample-accurate-sic-benchmark PRIVATE cxx_std_20)
+target_include_directories(js8core-sample-accurate-sic-benchmark PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(js8core-sample-accurate-sic-benchmark PRIVATE js8core)
 
 add_executable(js8core-iterative-demapping-test EXCLUDE_FROM_ALL tools/iterative_demapping_test.cpp)
 target_include_directories(js8core-iterative-demapping-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -264,6 +289,9 @@ if(BUILD_TESTING)
   add_test(NAME js8core-demodulation-window COMMAND js8core-demodulation-window-test)
   add_test(NAME js8core-candidate-acquisition COMMAND js8core-candidate-acquisition-test)
   add_test(NAME js8core-sic-filter COMMAND js8core-sic-filter-test)
+  add_test(NAME js8core-alternate-sic COMMAND js8core-alternate-sic-test)
+  add_test(NAME js8core-full-rate-timing COMMAND js8core-full-rate-timing-test)
+  add_test(NAME js8core-sample-accurate-sic COMMAND js8core-sample-accurate-sic-test)
   add_test(NAME js8core-soft-likelihood COMMAND js8core-soft-likelihood-test)
   add_test(NAME js8core-iterative-demapping COMMAND js8core-iterative-demapping-test)
   add_test(NAME js8core-ldpc-damping COMMAND js8core-ldpc-damping-test)

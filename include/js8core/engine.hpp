@@ -68,6 +68,7 @@ struct Decoded {
   // This new CRC result was obtained on the optional tracked-cancellation residual.
   bool after_tracked_sic = false;
   bool iterative_demapping_used = false;
+  bool after_alternate_sic = false;
 };
 
 struct IterativeDemappingStats {
@@ -110,6 +111,47 @@ struct SicFilterStats {
   std::uint64_t elapsed_us = 0;  // Subtraction wall time.
 };
 
+// Full-rate timing refinement of ordinary SIC subtraction for one submode.
+// Energy/depth measurements remain tool-side against synthetic ground truth.
+struct SampleAccurateSicStats {
+  int mode = -1;
+  std::size_t attempts = 0;      // Frames considered for refinement.
+  std::size_t corrected = 0;     // Refined start accepted and used.
+  std::size_t unchanged = 0;     // No meaningful correction proposed.
+  std::size_t rejected = 0;      // Ambiguous or unsupported correction refused.
+  std::size_t budget_skipped = 0;  // Optional budget/cancellation exhausted.
+  std::uint64_t elapsed_us = 0;  // Refinement wall time.
+  // Most recent refinement values, in full-rate samples and milliseconds.
+  int last_correction_samples = 0;
+  float last_correction_ms = 0.0f;
+  double last_score_before = 0.0;
+  double last_score_after = 0.0;
+  double last_confidence = 0.0;
+};
+
+struct AlternateSicStats {
+  enum class Skip {
+    None, NoCancellation, SameFilter, IncompleteHistory, Budget, ReplayRejected, NoOpportunity
+  };
+  Skip skip = Skip::None;
+  std::size_t attempts = 0;
+  std::size_t replayed = 0;
+  std::size_t adaptive_replayed = 0;
+  std::size_t tracked_replayed = 0;
+  std::size_t replay_rejected = 0;
+  std::size_t filter_replacements = 0;
+  std::size_t candidates = 0;
+  std::size_t decode_attempts = 0;
+  std::size_t ldpc_attempts = 0;
+  std::size_t crc_failures = 0;
+  std::size_t duplicates = 0;
+  std::size_t recoveries = 0;
+  double primary_energy = 0.0;
+  double alternate_energy = 0.0;
+  std::size_t scratch_decoder_bytes = 0; // Excludes temporary heap and FFT work.
+  std::uint64_t elapsed_us = 0;
+};
+
 // Summary emitted after a decode pass.
 struct DecodeFinished {
   std::size_t decoded = 0;
@@ -124,6 +166,10 @@ struct DecodeFinished {
   // and the selected filter length. Slots whose submode did not run keep
   // mode = -1 and zero counts.
   std::array<SicFilterStats, 5> sic_filter{};
+  // Normal, Fast, Turbo, Slow, Ultra. Full-rate timing refinement counters.
+  // Slots whose submode did not run keep mode = -1 and zero counts.
+  std::array<SampleAccurateSicStats, 5> sample_accurate_sic{};
+  std::array<AlternateSicStats, 5> alternate_sic{};
 };
 
 // A UI-oriented spectrum snapshot.
@@ -179,6 +225,23 @@ struct EngineConfig {
   // Symbol-duration multiplier for the enabled policy. Invalid values select
   // the 3.0 policy default. Benchmarks override it at runtime.
   float sic_filter_symbol_multiplier = 0.0f;
+  // Coherent sequence retry: 3 symbols by default, 2 for shorter blocks, 0 to disable.
+  int coherent_sequence_symbols = 3;
+  // Refine ordinary SIC subtraction to the nearest full-rate sample. Set to
+  // false to preserve the downsampled-grid start.
+  bool sample_accurate_sic = true;
+  // Search half-width in downsampled samples, converted with the submode
+  // downsampling factor. Invalid values select the 1.0 default.
+  float sample_accurate_sic_search_radius = 1.0f;
+  // Symbols per correlation block, clamped to [1, 8].
+  int sample_accurate_sic_block_symbols = 4;
+  bool alternate_sic_residual = true;
+  int alternate_sic_filter_length = 1400;
+  int alternate_sic_max_passes = 1;
+  int alternate_sic_replay_limit = 8;
+  int alternate_sic_candidate_limit = 8;
+  bool alternate_sic_targeted = false;
+  bool alternate_sic_quality_selection = false;
 };
 
 // Request to encode and transmit a user message.

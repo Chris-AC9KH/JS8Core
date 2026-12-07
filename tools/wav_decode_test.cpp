@@ -112,7 +112,8 @@ bool same_frame(events::Decoded const& a, events::Decoded const& b) {
       a.snr == b.snr && a.frequency == b.frequency && a.xdt == b.xdt && a.quality == b.quality &&
       a.drift_ms == b.drift_ms && a.capture_drift_ms == b.capture_drift_ms &&
       a.tracking_used == b.tracking_used && a.after_tracked_sic == b.after_tracked_sic &&
-      a.iterative_demapping_used == b.iterative_demapping_used;
+      a.iterative_demapping_used == b.iterative_demapping_used &&
+      a.after_alternate_sic == b.after_alternate_sic;
 }
 
 }  // namespace
@@ -180,6 +181,7 @@ int main(int argc, char** argv) {
     state.params.symbol_tracking = SymbolTracking::Disabled;
     state.params.tracked_sic = false;
     state.params.adaptive_sic = false;
+    state.params.alternate_sic_residual = false;
     state.params.deep_sync = false;
     state.params.iterative_demapping = false;
     state.params.ldpc_damping = ldpc_damping;
@@ -319,6 +321,20 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "ITERATIVE\t%s\t%zu\t%zu\t%.3f\t%.3f\n",
                    basename.c_str(), before.size(), results.size(), enabled_ms, iterative_ms);
     }
+    if (DecodeParams{}.alternate_sic_residual) {
+      auto const primary = std::move(results);
+      results.clear();
+      state.params.alternate_sic_residual = true;
+      run(results);
+      bool preserved = results.size() >= primary.size() &&
+          std::equal(primary.begin(), primary.end(), results.begin(), same_frame);
+      for (std::size_t i = primary.size(); preserved && i < results.size(); ++i)
+        preserved = results[i].after_alternate_sic;
+      if (!preserved) {
+        std::fprintf(stderr, "%s: alternate SIC changed primary results\n", basename.c_str());
+        ++failures;
+      }
+    }
     int const count = static_cast<int>(baseline.size());
     for (auto const& decoded : results) {
       if (records) {
@@ -344,6 +360,16 @@ int main(int argc, char** argv) {
     // separately, using the expected JS8Core counts for the pinned fixtures.
     if (records) continue;
 
+    // The report-only coherent sequence retry can find this transmission
+    // on successive residuals. Require exactly one report for the recovery.
+    if (basename == "A_2_6.wav" &&
+        std::count_if(baseline.begin(), baseline.end(), [](auto const& frame) {
+          return frame.type == 3 && frame.data == "SIsrh8l+CDqU" &&
+              std::abs(frame.frequency - 839.625f) < 3.0f && std::abs(frame.xdt - 0.50f) < 0.05f;
+        }) != 1) {
+      std::fprintf(stderr, "%s: expected one coherent sequence reference frame\n", argv[arg]);
+      ++failures;
+    }
     // A_1_4 and A_2_5 are the same recording; JS8Core's last-try decoder
     // recovers one more frame than the pinned desktop decoder on each.
     // The extended ordinary window also recovers a frame in A_2_9.
@@ -355,20 +381,30 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "%s: missing the extended-window reference frame\n", argv[arg]);
       ++failures;
     }
+    if (basename == "A_2_9.wav" &&
+        std::count_if(baseline.begin(), baseline.end(), [](auto const& frame) {
+          return frame.type == 3 && frame.data == "SISux-uGBfqM" &&
+              std::abs(frame.frequency - 592.625f) < 3.0f && std::abs(frame.xdt - 0.20f) < 0.05f;
+        }) != (wrap ? 0 : 1)) {
+      std::fprintf(stderr, "%s: unexpected sample-accurate SIC reference-frame count\n", argv[arg]);
+      ++failures;
+    }
     struct Known {
       char const* name;
       int expected;
     };
     static constexpr std::array<Known, 9> kReference = {{
         {"A_1_4.wav", 5}, {"A_2_1.wav", 0}, {"A_2_3.wav", 3},
-        {"A_2_5.wav", 5}, {"A_2_6.wav", 4}, {"A_2_9.wav", 10},
+        {"A_2_5.wav", 5}, {"A_2_6.wav", 5}, {"A_2_9.wav", 10},
         {"A_3_3.wav", 3}, {"E_1_1.wav", 1}, {"E_2_1.wav", 1},
     }};
     for (auto const& known : kReference) {
       if (basename != known.name) continue;
-      if (count != known.expected) {
+      // Sample-accurate SIC adds this recovery only when the window is contiguous.
+      int const expected = known.expected + (basename == "A_2_9.wav" && !wrap ? 1 : 0);
+      if (count != expected) {
         std::fprintf(stderr, "%s: expected reference %d decodes, received %d\n",
-                     argv[arg], known.expected, count);
+                     argv[arg], expected, count);
         ++failures;
       }
       break;

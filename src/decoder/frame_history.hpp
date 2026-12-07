@@ -33,6 +33,12 @@ struct ReportedFrame {
   Frame frame;
 };
 
+inline bool same_transmission(ReportedFrame const& entry, float frequency,
+                              float offset, Frame const& frame) {
+  return entry.frame == frame && std::abs(frequency - entry.frequency) <= 3.0f &&
+      std::abs(offset - entry.offset) <= 0.05f;
+}
+
 // An OSD candidate near a different reported frame may be a subtraction
 // residual. An exact nearby match takes precedence over any conflict.
 inline bool different_frame_near(std::span<ReportedFrame const> reported,

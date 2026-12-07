@@ -340,6 +340,114 @@ std::optional<BitLikelihoods> make_soft_likelihoods(
   return result;
 }
 
+std::optional<BitLikelihoods> make_sequence_likelihoods(
+    ToneObservations const& observations, protocol::CostasArray const& costas,
+    DisturbanceModel const& noise, int block_symbols, DecodeControl const* control) {
+  if ((block_symbols != 2 && block_symbols != 3) || !valid(noise) || !allowed(control))
+    return {};
+  for (auto const& symbol : observations)
+    for (auto const z : symbol)
+      if (!finite(z)) return {};
+
+  // Fit relative phase using adjacent Costas symbols. Absolute phase may
+  // differ between Costas blocks and is not needed for the data likelihood.
+  struct PilotPair {
+    std::complex<double> cross;
+    int tone_step;
+  };
+  std::array<std::array<PilotPair, 6>, 3> pairs{};
+  std::array<double, 3> power{};
+  for (int block = 0; block < 3; ++block) {
+    for (int j = 0; j < 6; ++j) {
+      int const first = costas[block][j], second = costas[block][j + 1];
+      auto const a = std::complex<double>(observations[36 * block + j][first]) /
+          std::sqrt(noise.variance[first]);
+      auto const b = std::complex<double>(observations[36 * block + j + 1][second]) /
+          std::sqrt(noise.variance[second]);
+      pairs[block][j] = {b * std::conj(a), second - first};
+      power[block] += 0.5 * (std::norm(a) + std::norm(b));
+    }
+  }
+  auto cross_sum = [&](int block, double beta) {
+    std::complex<double> sum{};
+    for (auto const& pair : pairs[block])
+      sum += pair.cross * std::polar(1.0, -beta * pair.tone_step);
+    return sum;
+  };
+  double best = 0.0, omega = 0.0, beta = 0.0;
+  constexpr int phase_steps = 32;
+  constexpr double phase_step = 0.05;
+  for (int step = -phase_steps; step <= phase_steps; ++step) {
+    if (!allowed(control)) return {};
+    double const trial = step * phase_step;
+    auto const sum = cross_sum(0, trial) + cross_sum(2, trial);
+    // The acquisition has already corrected carrier frequency. Restrict
+    // the residual to a small fraction of a cycle per symbol.
+    double const slope = std::clamp(std::arg(sum), -0.4, 0.4);
+    double const score = std::real(sum * std::polar(1.0, -slope));
+    if (score > best) {
+      best = score;
+      beta = trial;
+      omega = slope;
+    }
+  }
+  if (best <= 0.2 * (power[0] + power[2]) ||
+      std::abs(beta) == phase_steps * phase_step ||
+      std::real(cross_sum(1, beta) * std::polar(1.0, -omega)) <= 0.2 * power[1])
+    return {};
+
+  BitLikelihoods result{};
+  // The two 29-symbol data runs are separated by Costas symbols. Never
+  // carry a block's assumed channel across that gap.
+  for (int run = 0; run < 2; ++run) {
+    for (int offset = 0; offset < 29; offset += block_symbols) {
+      int const count = std::min(block_symbols, 29 - offset);
+      int const start = 36 * run + 7 + offset;
+      std::array<std::array<std::complex<double>, 8>, 3> matched{};
+      std::array<double, 8> penalty{};
+      for (int tone = 0; tone < 8; ++tone) {
+        penalty[tone] = noise.amplitude * noise.amplitude / noise.variance[tone];
+        for (int j = 0; j < count; ++j)
+          matched[j][tone] = std::complex<double>(observations[start + j][tone]) *
+              std::polar(2.0 * noise.amplitude / noise.variance[tone], -omega * j - beta * tone);
+      }
+
+      // Uniform prior on the shared phase: integrating the complex Gaussian
+      // likelihood gives log I0(|sum matched|) minus the signal-energy cost.
+      std::array<double, 512> scores{};
+      int const hypotheses = 1 << (3 * count);
+      double best_score = -std::numeric_limits<double>::infinity();
+      for (int sequence = 0; sequence < hypotheses; ++sequence) {
+        if (sequence % 64 == 0 && !allowed(control)) return {};
+        std::complex<double> sum{};
+        double cost = 0.0;
+        for (int j = 0; j < count; ++j) {
+          int const tone = (sequence >> (3 * j)) & 7;
+          sum += matched[j][tone];
+          cost += penalty[tone];
+        }
+        double const score = log_i0(std::abs(sum)) - cost;
+        if (!std::isfinite(score)) return {};
+        scores[sequence] = score;
+        best_score = std::max(best_score, score);
+      }
+      std::array<std::array<double, 8>, 3> marginals{};
+      for (int sequence = 0; sequence < hypotheses; ++sequence) {
+        double const weight = std::exp(scores[sequence] - best_score);
+        for (int j = 0; j < count; ++j)
+          marginals[j][(sequence >> (3 * j)) & 7] += weight;
+      }
+      for (int j = 0; j < count; ++j) {
+        for (auto& weight : marginals[j])
+          weight = std::log(std::max(weight, std::numeric_limits<double>::min()));
+        append_symbol(result, 29 * run + offset + j, marginals[j]);
+      }
+    }
+  }
+  if (!allowed(control)) return {};
+  return result;
+}
+
 std::optional<BitLikelihoods> make_adaptive_likelihoods(
     ToneObservations const& observations, protocol::CostasArray const& costas,
     DisturbanceModel const& noise, DecodeControl const* control) {

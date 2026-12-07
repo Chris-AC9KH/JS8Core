@@ -215,6 +215,15 @@ existing attempts and reports CRC-valid recoveries without subtracting them
 from the audio. Set `EngineConfig::quadratic_phase` or
 `DecodeParams::quadratic_phase` to `false` to disable the retry.
 
+### Experimental coherent sequence demapping
+
+The decoder tries a three-symbol coherent block likelihood after the established
+per-candidate decode paths. It uses phase continuity across data symbols and
+reports validated recoveries without using them for cancellation. Set
+`EngineConfig::coherent_sequence_symbols` (or the matching `DecodeParams`
+field) to `2` for shorter blocks or `0` to disable the retry. See
+[initial validation](docs/coherent-sequence-validation.md).
+
 ## Adaptive interference cancellation
 
 Adaptive interference cancellation is enabled by default. After a CRC-validated
@@ -242,6 +251,28 @@ unchanged. See
 [speed-dependent SIC filter validation](docs/sic-filter-length-validation.md)
 for the filter construction, deterministic cancellation and rescue fixtures,
 the submode sweep, per-submode recommendations, and remaining limitations.
+
+## Sample-accurate SIC timing refinement
+
+Ordinary reconstructed-signal subtraction refines the subtraction start to the
+nearest full-rate (12 kHz) integer sample by default
+(`EngineConfig::sample_accurate_sic` and `DecodeParams::sample_accurate_sic`
+default to `true`), with `sample_accurate_sic_search_radius` (default `1.0`
+downsampled samples) and `sample_accurate_sic_block_symbols` (default `4`
+symbols). Set `sample_accurate_sic` to `false` to preserve the
+downsampled-grid candidate epoch. See
+[sample-accurate SIC validation](docs/sample-accurate-sic-validation.md) for the
+refinement algorithm, guardrails, deterministic rescue fixture, submode sweep,
+and adaptive-cancellation interaction.
+
+## Alternate SIC residual recovery
+
+The decoder can run one additional search on a short-filter cancellation
+residual after primary decoding, using the remaining optional budget. It
+rebuilds the alternate residual from the original audio and reports validated
+additional frames without modifying the primary residual. Set
+`EngineConfig::alternate_sic_residual` (or the matching `DecodeParams` field)
+to `false` to opt out. See [alternate SIC validation](docs/alternate-sic-validation.md).
 
 ## LDPC near-miss recovery
 

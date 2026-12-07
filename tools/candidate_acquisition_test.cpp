@@ -243,8 +243,17 @@ void test_recovery() {
   std::array const coords{std::pair{base_hz, -1.25}, std::pair{adjacent_hz, 1.5}};
   auto state = capture(mode, waves, 1109);
   auto const defaults = decode(state, mode, coords);
-  require(defaults.decoded == 3 && defaults.stats.recoveries == 1,
-          "default acquisition recovers the weaker Slow frame");
+  require(defaults.decoded == 3 && defaults.false_frames == 0,
+          "default decoding recovers both Slow frames");
+
+  // With sample-accurate SIC the ordinary pass already recovers the weaker
+  // frame. Hold subtraction timing at the original grid to exercise deferred
+  // acquisition separately, using the same audio.
+  state.params.sample_accurate_sic = false;
+  auto const deferred = decode(state, mode, coords);
+  require(deferred.decoded == 3 && deferred.stats.recoveries == 1 &&
+              deferred.false_frames == 0,
+          "deferred acquisition recovers the weaker Slow frame");
   configure(state, 0);
   auto const baseline = decode(state, mode, coords);
   require(baseline.decoded == 1 && baseline.acquired == 1,

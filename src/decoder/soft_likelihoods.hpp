@@ -50,6 +50,12 @@ std::optional<BitLikelihoods> make_soft_likelihoods(
     ToneObservations const&, DisturbanceModel const&, PilotChannel const* = nullptr,
     DecodeControl const* = nullptr);
 
+// Marginalize one unknown phase per short data block. Adjacent known
+// pilot tones constrain the relative time and tone phase corrections.
+std::optional<BitLikelihoods> make_sequence_likelihoods(
+    ToneObservations const&, protocol::CostasArray const&, DisturbanceModel const&,
+    int block_symbols, DecodeControl const* = nullptr);
+
 // Noncoherent likelihood with a separate variance per tone and a multiplier
 // for broadband bursts. Returns no retry when the disturbance is nearly uniform.
 std::optional<BitLikelihoods> make_adaptive_likelihoods(

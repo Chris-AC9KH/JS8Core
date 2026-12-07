@@ -31,6 +31,7 @@
 
 #include "src/decoder/decoder_tables.hpp"
 #include "src/decoder/soft_likelihoods.hpp"
+#include "sic_fixtures.hpp"
 #include "tracking_waveform.hpp"
 
 using namespace js8core;
@@ -43,6 +44,86 @@ static_assert(DecodeParams{}.coherent_likelihood);
 static_assert(EngineConfig{}.coherent_likelihood);
 static_assert(DecodeParams{}.adaptive_whitening && EngineConfig{}.adaptive_whitening);
 static_assert(DecodeParams{}.quadratic_phase && EngineConfig{}.quadratic_phase);
+static_assert(DecodeParams{}.coherent_sequence_symbols == 3 &&
+              EngineConfig{}.coherent_sequence_symbols == 3);
+
+bool sequence_likelihoods_test() {
+  auto const& pilots = costas(CostasType::Modified);
+  DisturbanceModel noise;
+  noise.variance.fill(1.0);
+  noise.amplitude = 2.0;
+  ToneObservations bins{};
+  auto observed = [](int symbol, int tone, double block_phase) {
+    return std::polar(2.0f, static_cast<float>(block_phase + 0.12 * symbol + 0.25 * tone));
+  };
+  for (int block = 0; block < 3; ++block)
+    for (int j = 0; j < 7; ++j) {
+      int const symbol = 36 * block + j;
+      int const tone = pilots[block][j];
+      bins[symbol][tone] = observed(symbol, tone, 1.9 * block);
+    }
+  for (int symbol = 7; symbol < 36; ++symbol)
+    bins[symbol][0] = observed(symbol, 0, -1.2);
+  for (int symbol = 43; symbol < 72; ++symbol)
+    bins[symbol][7] = observed(symbol, 7, 2.1);
+
+  // An equal-energy interferer is indistinguishable in symbol 8 alone.
+  // Its phase opposes the common phase of the correct adjacent tones.
+  bins[8][7] = -observed(8, 7, -1.2);
+  auto const single = make_soft_likelihoods(bins, noise);
+  if (!single || std::abs((*single)[3]) > 1e-5) return false;
+  for (int block_size : {2, 3}) {
+    auto const sequence = make_sequence_likelihoods(bins, pilots, noise, block_size);
+    if (!sequence || (*sequence)[3] > -1.0f) return false;
+    for (int bit = 0; bit < 174; ++bit)
+      if (bit < 87 ? (*sequence)[bit] >= 0.0f : (*sequence)[bit] <= 0.0f)
+        return false;
+  }
+
+  int probes = 0;
+  DecodeControl limit;
+  limit.optional_allowed = [&] { return ++probes <= 72; };
+  if (make_sequence_likelihoods(bins, pilots, noise, 3, &limit) || probes != 73)
+    return false;
+
+  // Reverse the relative phase on the held-out pilot block.
+  for (int j = 0; j < 7; j += 2) bins[36 + j][pilots[1][j]] *= -1.0f;
+  return !make_sequence_likelihoods(bins, pilots, noise, 2);
+}
+
+bool decode_sequence_fixture() {
+  using namespace test::sic;
+  auto const mode = mode_of(SubmodeId::I);
+  int const window = mode.tx_seconds * rate;
+  Signal signal{"COHERENT1234", 242.25, 1500.21, 0.5503};
+  signal.phase = 1.23;
+  Fixture fixture{"sequence-recovery", mode.id, {signal}, 1200.0, 0x51a707u};
+  auto const audio = mixture({component(signal, mode, window)}, fixture.noise_sigma,
+                             fixture.seed, window);
+  auto state = prepare_state(fixture, window, audio);
+  state.params.nfa = 1480;
+  state.params.nfb = 1510 + 7 * rate / mode.symbol_samples;
+  state.params.coherent_likelihood = true;
+  auto const decode = [&](int symbols, DecodeControl const& control = {}) {
+    state.params.coherent_sequence_symbols = symbols;
+    std::vector<std::string> frames;
+    decode_with_control(state, [&](events::Variant const& event) {
+      if (auto const* frame = std::get_if<events::Decoded>(&event))
+        frames.push_back(frame->data);
+    }, control);
+    return frames;
+  };
+  std::vector<std::string> const expected = JS8CORE_EXPECT_SOFT_DEMAPPER
+      ? std::vector<std::string>{signal.message} : std::vector<std::string>{};
+  DecodeControl deny;
+  deny.optional_allowed = [] { return false; };
+  if (decode(0).empty() && decode(2) == expected &&
+      decode(DecodeParams{}.coherent_sequence_symbols) == expected &&
+      decode(3, deny).empty())
+    return true;
+  std::fprintf(stderr, "coherent sequence retry: unexpected recovery or budget result\n");
+  return false;
+}
 
 bool adaptive_likelihoods_test() {
   auto const& pilots = costas(CostasType::Modified);
@@ -82,7 +163,7 @@ bool adaptive_likelihoods_test() {
 
 bool decode_whitening_fixture(bool bursts) {
   constexpr char frame[] = "Ux2zqX++++++";
-  constexpr int rate = kJs8RxSampleRate, count = 4 * rate, start = 1350, symbol_samples = 384;
+  constexpr int rate = js8core::kJs8RxSampleRate, count = 4 * rate, start = 1350, symbol_samples = 384;
   test::TrackingSignal wanted;
   wanted.start_seconds = static_cast<double>(start) / rate;
   wanted.symbol_seconds = static_cast<double>(symbol_samples) / rate;
@@ -106,13 +187,14 @@ bool decode_whitening_fixture(bool bursts) {
     double const audio = pilot_gain * state.samples[i] + noise + carrier;
     state.samples[i] = static_cast<std::int16_t>(std::clamp(audio, -32768.0, 32767.0));
   }
-  state.samples.resize(kJs8NtMax * rate);
+  state.samples.resize(js8core::kJs8NtMax * rate);
   state.params.nfa = 1450;
   state.params.nfb = 1620;
   state.params.nsubmodes = 1 << 4;
   state.params.kszI = count;
   state.params.symbol_tracking = SymbolTracking::Disabled;
   state.params.deep_sync = false;
+  state.params.coherent_sequence_symbols = 0;  // Isolate the whitening retry.
 
   auto decode = [&](DecodeControl const& control = {}) {
     int expected = 0, unexpected = 0;
@@ -168,7 +250,7 @@ bool decode_phase_fixture(double edge_phase = 0.0) {
   test::TrackingWaveform const signal(wanted), interference(competing);
 
   DecodeState state;
-  state.samples.resize(kJs8NtMax * rate);
+  state.samples.resize(js8core::kJs8NtMax * rate);
   std::mt19937 rng(105);
   for (int i = 0; i < count; ++i) {
     double const time = static_cast<double>(i) / rate;
@@ -258,7 +340,7 @@ bool load_wav(std::string const& path, std::vector<std::int16_t>& samples) {
             alignment == 2 && bits == 16;
       if (!in || !pcm) return false;
     } else if (std::memcmp(id, "data", 4) == 0) {
-      constexpr std::uint32_t max_bytes = 2 * kJs8NtMax * kJs8RxSampleRate;
+      constexpr std::uint32_t max_bytes = 2 * js8core::kJs8NtMax * js8core::kJs8RxSampleRate;
       if (!pcm || size == 0 || (size & 1u) || size > max_bytes) return false;
       std::vector<unsigned char> bytes(size);
       in.read(reinterpret_cast<char*>(bytes.data()), size);
@@ -482,7 +564,7 @@ std::size_t count_frames(std::vector<std::int16_t> const& samples, bool coherent
   state.params.tracked_sic = false;
   state.params.deep_sync = false;
   state.params.coherent_likelihood = coherent_likelihood;
-  state.samples.assign(static_cast<std::size_t>(kJs8NtMax * kJs8RxSampleRate), 0);
+  state.samples.assign(static_cast<std::size_t>(js8core::kJs8NtMax * js8core::kJs8RxSampleRate), 0);
   std::copy(samples.begin(), samples.end(), state.samples.begin());
   state.params.nfa = 200;
   state.params.nfb = 2500;
@@ -490,7 +572,8 @@ std::size_t count_frames(std::vector<std::int16_t> const& samples, bool coherent
   state.params.utc = 0;
   state.params.nsubmodes = 1;
   state.params.kposA = 0;
-  state.params.kszA = static_cast<int>(std::min<std::size_t>(samples.size(), 15 * kJs8RxSampleRate));
+  state.params.kszA = static_cast<int>(
+      std::min<std::size_t>(samples.size(), 15 * js8core::kJs8RxSampleRate));
   std::size_t count = 0;
   legacy_decode(state, [&](events::Variant const& event) {
     if (std::get_if<events::Decoded>(&event)) ++count;
@@ -528,6 +611,11 @@ int main(int argc, char** argv) {
 
   std::printf("[unit]\n");
   failures += signal_test() ? 0 : 1;
+  if (!sequence_likelihoods_test()) {
+    std::fprintf(stderr, "coherent sequence likelihoods: phase or budget regression\n");
+    ++failures;
+  }
+  failures += decode_sequence_fixture() ? 0 : 1;
   failures += noise_only_test() ? 0 : 1;
   failures += no_pilot_nan_test() ? 0 : 1;
   failures += large_phase_gate_test() ? 0 : 1;

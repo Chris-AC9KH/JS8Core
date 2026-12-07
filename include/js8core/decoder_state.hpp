@@ -70,6 +70,45 @@ struct DecodeParams {
   // non-finite values select the 3.0 policy default. Benchmarks override it
   // at runtime without recompilation.
   float sic_filter_symbol_multiplier = 0.0f;
+  // Coherent sequence retry: 3 symbols by default, 2 for shorter blocks, 0 to disable.
+  int coherent_sequence_symbols = 3;
+  // Refine the ordinary subtraction start to the nearest full-rate sample
+  // before cancelling a validated frame. Set to false to preserve the
+  // downsampled-grid start.
+  bool sample_accurate_sic = true;
+  // Search half-width in downsampled samples. It is converted with the
+  // submode's downsampling factor and bounded by the decoder.
+  float sample_accurate_sic_search_radius = 1.0f;
+  // Symbols per correlation block for the refinement search. Clamped to [1, 8].
+  int sample_accurate_sic_block_symbols = 4;
+  bool alternate_sic_residual = true;
+  int alternate_sic_filter_length = 1400;
+  int alternate_sic_max_passes = 1;  // Currently bounded to one.
+  int alternate_sic_replay_limit = 8;
+  int alternate_sic_candidate_limit = 8;
+  bool alternate_sic_targeted = false;
+  bool alternate_sic_quality_selection = false;
+};
+
+// Per-frame observation from the optional full-rate timing refinement.
+struct SicTimingRecord {
+  int mode = -1;
+  // Full-rate (12 kHz) sample indices relative to the decode window.
+  int original_start = 0;
+  int refined_start = 0;
+  int correction_samples = 0;
+  double score_before = 0.0;
+  double score_after = 0.0;
+  double sync_score_before = 0.0;
+  double sync_score_after = 0.0;
+  double data_score_before = 0.0;
+  double data_score_after = 0.0;
+  double confidence = 0.0;
+  double support = 0.0;
+  double peak_margin = 0.0;
+  bool accepted = false;
+  bool ambiguous = false;
+  bool budget_exhausted = false;
 };
 
 struct DecodeState {
@@ -85,6 +124,12 @@ struct DecodeState {
   // slot order (A, B, C, E, I). Null entries preserve existing behavior with
   // no overhead.
   std::array<std::vector<float>*, 5> residual_out{};
+  // Optional per-frame full-rate timing observations for tests and benchmarks.
+  // Entries are indexed in protocol slot order (A, B, C, E, I), matching
+  // residual_out. Null entries add no records.
+  std::array<std::vector<SicTimingRecord>*, 5> sic_timing_out{};
+  // Successfully rebuilt alternate residual, in the same slot order as residual_out.
+  std::array<std::vector<float>*, 5> alternate_residual_out{};
 };
 
 struct SpectrumState {

@@ -60,6 +60,8 @@ struct RunOutcome {
   std::vector<events::Decoded> frames;
   std::vector<float> residual;
   events::SicFilterStats stats{};
+  events::SampleAccurateSicStats timing_stats{};
+  std::vector<SicTimingRecord> timing;
   double wall_ms = 0.0;
 };
 
@@ -156,17 +158,24 @@ inline double projection(std::vector<float> const& x, std::vector<float> const& 
 }
 
 inline RunOutcome decode_once(DecodeState state, bool policy, float multiplier,
-                              std::size_t slot) {
+                              std::size_t slot, bool sample_accurate = false,
+                              float timing_radius = 1.0f, int timing_block = 4) {
   state.params.speed_dependent_sic_filter = policy;
   state.params.sic_filter_symbol_multiplier = policy ? multiplier : 0.0f;
+  state.params.sample_accurate_sic = sample_accurate;
+  state.params.sample_accurate_sic_search_radius = timing_radius;
+  state.params.sample_accurate_sic_block_symbols = timing_block;
   RunOutcome out;
   std::vector<float> residual;
   state.residual_out[slot] = &residual;
+  if (sample_accurate) state.sic_timing_out[slot] = &out.timing;
   auto const started = std::chrono::steady_clock::now();
   legacy_decode(state, [&](events::Variant const& event) {
     if (auto const* frame = std::get_if<events::Decoded>(&event)) out.frames.push_back(*frame);
-    if (auto const* finished = std::get_if<events::DecodeFinished>(&event))
+    if (auto const* finished = std::get_if<events::DecodeFinished>(&event)) {
       out.stats = finished->sic_filter[slot];
+      out.timing_stats = finished->sample_accurate_sic[slot];
+    }
   });
   out.wall_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - started).count();
@@ -197,7 +206,9 @@ inline DecodeState prepare_state(Fixture const& fixture, int window,
   state.params.tracked_sic = false;
   state.params.deep_sync = false;
   state.params.coherent_likelihood = false;
+  state.params.coherent_sequence_symbols = 0;
   state.params.adaptive_sic = false;
+  state.params.alternate_sic_residual = false;
   state.params.ldpc_rescue = false;
   state.params.aided_redemodulation = false;
   state.params.adaptive_whitening = false;
