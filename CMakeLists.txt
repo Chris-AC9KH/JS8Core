@@ -331,6 +331,12 @@ if(BUILD_TESTING)
       COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/reference/compare_wav_results_test.py)
   endif()
   add_test(NAME js8core-engine-smoke COMMAND js8core-engine-smoke-test)
+  # The roundtrip matrix decodes every submode at three frequencies and three
+  # noise levels with library defaults. Debug builds are unoptimised and the
+  # default-on sample-accurate SIC refinement adds about 40% (roughly 200 s
+  # total on the CI runner), so give this test headroom over CTest's default
+  # timeout. The Release build is unaffected (~10 s).
+  set_tests_properties(js8core-decoder-roundtrip PROPERTIES TIMEOUT 300)
 endif()
 
 add_executable(js8core-wav-decode-test EXCLUDE_FROM_ALL
