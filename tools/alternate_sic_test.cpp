@@ -152,6 +152,50 @@ bool tests() {
         "interruption after replay must prevent alternate reports");
   check(recovered(repeated) && repeated.alternate == full.alternate,
         "an interrupted call must not leave stale audio or transforms");
+
+  auto deep_params = state.params;
+  deep_params.alternate_sic_residual = true;
+  auto const chronological = std::span(state.samples).first(deep_params.kszB);
+  auto const snapshot = DecodeSnapshot::create(
+      std::vector<std::int16_t>(chronological.begin(), chronological.end()), deep_params,
+      {1, 2, 3, static_cast<std::int64_t>(DecodeSnapshot::max_samples) - 1000});
+  auto const primary = decode_primary(snapshot);
+  auto const primary_residual = primary.submodes[1].residual;
+  auto const enhanced = recover_enhanced(primary);
+  auto const deep = recover_deep(primary, &enhanced);
+  check(primary.frames.size() == 1 && enhanced.frames.empty() && deep.frames.size() == 1 &&
+            deep.status == DeepCompletion::Complete &&
+            deep.frames[0].data == "WEAK-ECHO---" && deep.frames[0].snapshot_sequence == 3 &&
+            deep.frames[0].deep_recovery == events::DeepRecoveryStrategy::AlternateResidual &&
+            deep.submodes[1].alternate.replayed == 1,
+        "Tier 3 recovers a weak frame using chronological replay across a ring boundary");
+  check(primary.submodes[1].residual == primary_residual &&
+            std::ranges::equal(primary.snapshot->samples(), chronological),
+        "Tier 3 preserves the original snapshot and primary residual");
+  auto prior = enhanced;
+  prior.frames = deep.frames;
+  check(recover_deep(primary, &prior).frames.empty(),
+        "Tier 3 does not redispatch a frame already reported by an earlier tier");
+  prior.snapshot = DecodeSnapshot::create(
+      std::vector<std::int16_t>(chronological.begin(), chronological.end()), deep_params,
+      primary.snapshot->identity());
+  check(recover_deep(primary, &prior).status == DeepCompletion::InvalidInput,
+        "Tier 3 rejects recovery reports from a different snapshot");
+  auto const denied_deep = recover_deep(primary, &enhanced, {}, {{}, [] { return false; }});
+  check(denied_deep.status == DeepCompletion::BudgetExpired && denied_deep.frames.empty() &&
+            denied_deep.submodes[1].alternate.attempts == 0,
+        "Tier 3 deadline denial prevents replay");
+  bool cancel_deep = false;
+  auto const stopped_deep = recover_deep(primary, &enhanced,
+      [&](events::Decoded const&) { cancel_deep = true; }, {[&] { return cancel_deep; }, {}});
+  check(stopped_deep.status == DeepCompletion::Canceled && stopped_deep.frames.size() == 1,
+        "Tier 3 cancellation preserves its completed report");
+  deep_params.alternate_sic_replay_limit = 0;
+  auto const capped_primary = decode_primary(DecodeSnapshot::create(
+      std::vector<std::int16_t>(chronological.begin(), chronological.end()), deep_params));
+  auto const capped_deep = recover_deep(capped_primary);
+  check(capped_deep.frames.empty() && capped_deep.submodes[1].alternate.skip == Skip::IncompleteHistory,
+        "Tier 3 does not search a residual built from incomplete cancellation history");
   state.params.alternate_sic_replay_limit = 0;
   auto const capped = decode(state, rescue.submode, 1);
   check(primary_equal(off, capped) && capped.stats.skip == Skip::IncompleteHistory &&

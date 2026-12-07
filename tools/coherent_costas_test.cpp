@@ -375,6 +375,18 @@ int main() {
         acquired.frames[0].type == 4 && std::abs(acquired.frames[0].frequency - 1506.0f) < 1.0f &&
         std::abs(acquired.frames[0].xdt - 0.0125f) < 0.006f,
         "deep sync recovers a frame below the ordinary coarse cutoff");
+  weak.params.deep_sync = true;
+  weak.params.adaptive_sic = false;
+  weak.params.alternate_sic_residual = false;
+  weak.samples.resize(weak.params.kszI);
+  auto const snapshot = DecodeSnapshot::create(std::move(weak.samples), weak.params);
+  auto const primary_weak = decode_primary(snapshot);
+  auto const tier3_weak = recover_deep(primary_weak);
+  check(primary_weak.frames.empty() && tier3_weak.frames.size() == 1 &&
+        tier3_weak.frames[0].data == "Ux2zqX++++++" &&
+        tier3_weak.frames[0].deep_recovery == events::DeepRecoveryStrategy::DeepCostas &&
+        tier3_weak.submodes[4].deep_costas_attempts > 0,
+        "Tier 3 can acquire a frame even when Tier 1 has no unresolved candidate");
 
   auto negative = late_turbo_window();
   negative.params.deep_sync = true;

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -48,6 +49,15 @@ struct SyncState {
   } sync {0};
 };
 
+enum class RecoveryStrategy {
+  None, CoherentLikelihood, OrderedStatistics, AdaptiveWhitening, QuadraticPhase,
+  CoherentSequence, LdpcRescue, AidedRedemodulation, IterativeDemapping
+};
+
+enum class DeepRecoveryStrategy {
+  None, Tracking, TrackedSic, DeepCostas, AlternateResidual, AdaptiveResidual
+};
+
 // A fully decoded frame.
 struct Decoded {
   int utc = 0;
@@ -69,6 +79,13 @@ struct Decoded {
   bool after_tracked_sic = false;
   bool iterative_demapping_used = false;
   bool after_alternate_sic = false;
+  bool primary = false;
+  std::uint64_t snapshot_sequence = 0;
+  std::optional<std::uint64_t> primary_enqueue_to_frame_us;
+  std::optional<std::uint64_t> primary_event_queue_us;
+  // Non-None for an additional frame reported by the Tier 2 worker.
+  RecoveryStrategy enhanced_recovery = RecoveryStrategy::None;
+  DeepRecoveryStrategy deep_recovery = DeepRecoveryStrategy::None;
 };
 
 struct IterativeDemappingStats {
@@ -152,6 +169,23 @@ struct AlternateSicStats {
   std::uint64_t elapsed_us = 0;
 };
 
+struct PrimarySchedulingStats {
+  std::uint64_t snapshot_sequence = 0;
+  std::uint64_t queue_wait_us = 0;
+  std::uint64_t snapshot_us = 0;
+  std::uint64_t first_frame_us = 0;  // From enqueue; zero when no frame was emitted.
+  std::uint64_t completion_us = 0;   // From enqueue.
+  std::size_t coalesced_requests = 0;
+  std::size_t superseded_windows = 0;
+  std::uint64_t overlapping_requests = 0;  // Cumulative since engine creation.
+  std::uint64_t capture_discontinuities = 0;
+  std::uint64_t invalidated_pending_requests = 0;
+  std::uint64_t epoch_canceled_requests = 0;
+  std::uint64_t session_canceled_requests = 0;
+  std::uint64_t overwritten_requests = 0;
+  std::size_t queue_depth_at_dequeue = 0;
+};
+
 // Summary emitted after a decode pass.
 struct DecodeFinished {
   std::size_t decoded = 0;
@@ -170,6 +204,7 @@ struct DecodeFinished {
   // Slots whose submode did not run keep mode = -1 and zero counts.
   std::array<SampleAccurateSicStats, 5> sample_accurate_sic{};
   std::array<AlternateSicStats, 5> alternate_sic{};
+  std::optional<PrimarySchedulingStats> primary_scheduling;
 };
 
 // A UI-oriented spectrum snapshot.
@@ -183,6 +218,14 @@ struct Spectrum {
 using Variant = std::variant<DecodeStarted, SyncStart, SyncState, Decoded, DecodeFinished, Spectrum>;
 
 }  // namespace events
+
+enum class DecodeExecutionMode {
+  Legacy,
+  PrimaryOnly,
+  // PrimaryOnly followed by bounded asynchronous Tier 2 and 3 recovery.
+  // This is the default.
+  Tiered,
+};
 
 struct EngineConfig {
   int sample_rate_hz = 0;
@@ -242,6 +285,12 @@ struct EngineConfig {
   int alternate_sic_candidate_limit = 8;
   bool alternate_sic_targeted = false;
   bool alternate_sic_quality_selection = false;
+  DecodeExecutionMode decode_execution = DecodeExecutionMode::Tiered;
+  bool primary_decode_diagnostics = false;
+  // Monotonic wall-time allowance from Tier 2 submission. Zero disables it.
+  int enhanced_decode_budget_ms = 250;
+  // Separate allowance after Tier 2, on the same preemptible worker.
+  int deep_decode_budget_ms = 250;
 };
 
 // Request to encode and transmit a user message.

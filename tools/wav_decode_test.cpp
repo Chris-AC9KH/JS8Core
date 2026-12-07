@@ -116,6 +116,19 @@ bool same_frame(events::Decoded const& a, events::Decoded const& b) {
       a.after_alternate_sic == b.after_alternate_sic;
 }
 
+void print_decoded(events::Decoded const& decoded, std::string const& basename, bool records) {
+  if (records) {
+    const auto hex = hex_text(decoded.data);
+    // Common desktop/JS8Core record layout: file, frame type, mode,
+    // SNR dB, audio Hz, DT seconds, quality, hexadecimal UTF-8 payload.
+    std::printf("RECORD\t%s\t%d\t%d\t%d\t%.4f\t%.4f\t%.4f\t%s\n",
+                basename.c_str(), decoded.type, decoded.mode, decoded.snr,
+                decoded.frequency, decoded.xdt, decoded.quality, hex.c_str());
+  } else {
+    std::printf("  %s\n", decoded.data.c_str());
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -123,12 +136,19 @@ int main(int argc, char** argv) {
   bool adaptive_sic = true;
   bool iterative_demapping = false;
   bool secondary_timing_peaks = false, time_aware_candidate_suppression = false;
+  auto execution = DecodeExecutionMode::Legacy;
+  bool run_deep_recovery = false;
   float ldpc_damping = DecodeParams{}.ldpc_damping;
   SymbolTracking tracking = SymbolTracking::Both;
   int mode_arg = 1;
   while (mode_arg < argc && std::string_view(argv[mode_arg]).starts_with("--") && valid) {
     std::string_view option(argv[mode_arg++]);
     if (option == "--records") records = true;
+    else if (option == "--primary") execution = DecodeExecutionMode::PrimaryOnly;
+    else if (option == "--enhanced" || option == "--tiered") {
+      execution = DecodeExecutionMode::Tiered;
+      run_deep_recovery = option == "--tiered";
+    }
     else if (option == "--wrap") wrap = true;
     else if (option == "--tracked-sic") tracked_sic = true;
     else if (option == "--adaptive-sic") adaptive_sic = true;
@@ -154,7 +174,7 @@ int main(int argc, char** argv) {
       (std::string_view(argv[mode_arg]) != "A" && std::string_view(argv[mode_arg]) != "a" &&
        std::string_view(argv[mode_arg]) != "E" && std::string_view(argv[mode_arg]) != "e")) {
     std::fprintf(stderr,
-                 "usage: %s [--records] [--tracking disabled|frequency|timing|both] "
+                 "usage: %s [--records] [--primary|--enhanced|--tiered] [--tracking disabled|frequency|timing|both] "
                  "[--wrap] [--tracked-sic] [--adaptive-sic] [--deep-sync] [--iterative-demapping] "
                  "[--ldpc-damping alpha] [--secondary-timing-peaks] [--time-aware-candidate-suppression] "
                  "<mode A|E> <file.wav>... (tracking, tracked_sic, adaptive_sic, deep_sync default on)\n", argv[0]);
@@ -187,22 +207,18 @@ int main(int argc, char** argv) {
     state.params.ldpc_damping = ldpc_damping;
     state.params.secondary_timing_peaks = secondary_timing_peaks;
     state.params.time_aware_candidate_suppression = time_aware_candidate_suppression;
-    state.samples.assign(static_cast<std::size_t>(kJs8NtMax * kJs8RxSampleRate), 0);
     // Reject oversized input rather than writing beyond the 60-second ring.
-    if (samples.size() > state.samples.size()) {
+    if (samples.size() > DecodeSnapshot::max_samples) {
       std::fprintf(stderr, "WAV longer than decoder ring: %s\n", argv[arg]);
       ++failures;
       continue;
     }
-    std::copy(samples.begin(), samples.end(), state.samples.begin());
     state.params.nfa = 200;
     state.params.nfb = 2500;
     state.params.nfqso = 1500;
     state.params.utc = 0;
 
     int const window_start = wrap ? (kJs8NtMax - 1) * kJs8RxSampleRate : 0;
-    if (wrap) std::rotate(state.samples.begin(), state.samples.begin() + kJs8RxSampleRate,
-                           state.samples.end());
     if (mode == 'A' || mode == 'a') {
       state.params.nsubmodes = 1 << 0;
       state.params.kposA = window_start;
@@ -217,6 +233,64 @@ int main(int argc, char** argv) {
     }
 
     const auto basename = std::filesystem::path(argv[arg]).filename().string();
+    if (execution != DecodeExecutionMode::Legacy) {
+      // WAV audio is chronological. Vary the original capture origin for the
+      // wrap case; the snapshot geometry and valid sample count stay intact.
+      bool const normal = mode == 'A' || mode == 'a';
+      auto params = state.params;
+      params.kposA = params.kposE = 0;
+      params.iterative_demapping = iterative_demapping;
+      if (run_deep_recovery) {
+        params.symbol_tracking = tracking;
+        params.tracked_sic = tracked_sic;
+        params.deep_sync = deep_sync;
+        params.adaptive_sic = adaptive_sic;
+        params.alternate_sic_residual = DecodeParams{}.alternate_sic_residual;
+      }
+      auto snapshot = DecodeSnapshot::create(std::move(samples), params, {0, 0, 0, window_start});
+      auto const result = decode_primary(std::move(snapshot), {}, {}, true);
+      if (result.status != PrimaryCompletion::Complete) {
+        std::fprintf(stderr, "%s: invalid primary decode window\n", basename.c_str());
+        ++failures;
+        continue;
+      }
+      for (auto const& decoded : result.frames) print_decoded(decoded, basename, records);
+      std::fprintf(stderr, "PRIMARY\t%s\t%zu\t%lld\t%lld\t%zu\n", basename.c_str(),
+                   result.frames.size(),
+                   result.first_frame ? static_cast<long long>(result.first_frame->count()) : -1LL,
+                   static_cast<long long>(result.elapsed.count()),
+                   result.submodes[normal ? 0 : 3].unresolved.size());
+      std::size_t recovered = 0;
+      if (execution == DecodeExecutionMode::Tiered) {
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+        auto const enhanced = recover_enhanced(result, [&](events::Decoded const& decoded) {
+          print_decoded(decoded, basename, records);
+        }, {{}, [&] { return std::chrono::steady_clock::now() < deadline; }});
+        recovered = enhanced.frames.size();
+        if (enhanced.status == EnhancedCompletion::InvalidInput) ++failures;
+        std::fprintf(stderr, "ENHANCED\t%s\t%zu\t%lld\n", basename.c_str(), recovered,
+                     static_cast<long long>(enhanced.elapsed.count()));
+        if (run_deep_recovery && enhanced.status == EnhancedCompletion::Complete) {
+          auto const deep_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+          auto const deep = recover_deep(result, &enhanced, [&](events::Decoded const& decoded) {
+            print_decoded(decoded, basename, records);
+          }, {{}, [&] { return std::chrono::steady_clock::now() < deep_deadline; }});
+          recovered += deep.frames.size();
+          if (deep.status == DeepCompletion::InvalidInput) ++failures;
+          auto const& stats = deep.submodes[normal ? 0 : 3];
+          std::fprintf(stderr, "TIER3\t%s\t%zu\t%lld\t%zu\t%zu\t%d\t%d\n", basename.c_str(),
+                       deep.frames.size(), static_cast<long long>(deep.elapsed.count()),
+                       stats.tracking_attempts, stats.deep_costas_attempts,
+                       static_cast<int>(stats.alternate.skip), static_cast<int>(stats.adaptive.skip));
+        }
+      }
+      if (!records) std::printf("%s: %zu decodes\n", argv[arg], result.frames.size() + recovered);
+      continue;
+    }
+    state.samples.assign(DecodeSnapshot::max_samples, 0);
+    std::copy(samples.begin(), samples.end(), state.samples.begin());
+    if (wrap) std::rotate(state.samples.begin(), state.samples.begin() + kJs8RxSampleRate,
+                            state.samples.end());
     std::size_t cancellations = 0;
     auto run = [&](std::vector<events::Decoded>& results) {
       cancellations = 0;
@@ -336,19 +410,7 @@ int main(int argc, char** argv) {
       }
     }
     int const count = static_cast<int>(baseline.size());
-    for (auto const& decoded : results) {
-      if (records) {
-        const auto hex = hex_text(decoded.data);
-        // Common desktop/JS8Core record layout:
-        // file, frame type, mode, SNR dB, audio Hz, DT seconds,
-        // quality, hexadecimal UTF-8 payload.
-        std::printf("RECORD\t%s\t%d\t%d\t%d\t%.4f\t%.4f\t%.4f\t%s\n",
-                    basename.c_str(), decoded.type, decoded.mode, decoded.snr,
-                    decoded.frequency, decoded.xdt, decoded.quality, hex.c_str());
-      } else {
-        std::printf("  %s\n", decoded.data.c_str());
-      }
-    }
+    for (auto const& decoded : results) print_decoded(decoded, basename, records);
 
     if (records) {
       std::fprintf(stderr, "%s: %zu JS8Core decodes\n", basename.c_str(), results.size());

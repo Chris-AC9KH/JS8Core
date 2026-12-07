@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -50,6 +51,19 @@ constexpr std::size_t kSpectrumMinInput = 64;
 constexpr double kBoostGain = 3.1623;
 constexpr int kTurboRetryFrames = kCaptureRate;
 constexpr int kTimestampToleranceMs = 250;
+
+struct DecodeWindowFields {
+  int DecodeParams::*position;
+  int DecodeParams::*size;
+};
+
+constexpr std::array kDecodeWindows{
+    DecodeWindowFields{&DecodeParams::kposA, &DecodeParams::kszA},
+    DecodeWindowFields{&DecodeParams::kposB, &DecodeParams::kszB},
+    DecodeWindowFields{&DecodeParams::kposC, &DecodeParams::kszC},
+    DecodeWindowFields{&DecodeParams::kposE, &DecodeParams::kszE},
+    DecodeWindowFields{&DecodeParams::kposI, &DecodeParams::kszI},
+};
 
 // AudioOutput::stop() may join the rendering thread. If a host on_log callback
 // asks to stop TX from that same rendering thread, leave the stream open and
@@ -197,6 +211,8 @@ class Js8EngineImpl final : public Js8Engine {
         callbacks_(std::move(callbacks)),
         deps_(deps) {
     config_.optional_decode_budget_ms = std::clamp(config_.optional_decode_budget_ms, 0, 10000);
+    config_.enhanced_decode_budget_ms = std::clamp(config_.enhanced_decode_budget_ms, 0, 10000);
+    config_.deep_decode_budget_ms = std::clamp(config_.deep_decode_budget_ms, 0, 10000);
     if (!std::isfinite(config_.ldpc_damping) || config_.ldpc_damping < 0.0f ||
         config_.ldpc_damping >= 1.0f) {
       config_.ldpc_damping = 0.0f;
@@ -255,6 +271,8 @@ class Js8EngineImpl final : public Js8Engine {
 
     build_slot_plans();
     start_decode_thread();
+    if (tiered_recovery_enabled())
+      recovery_thread_ = std::thread([this] { recovery_loop(); });
     start_spectrum_thread();
     if (deps_.rig) rig_thread_ = std::thread([this] { rig_loop(); });
     if (deps_.audio_out) {
@@ -266,6 +284,7 @@ class Js8EngineImpl final : public Js8Engine {
     stop();
     shutdown_tx_thread();
     shutdown_decode_thread();
+    shutdown_recovery_thread();
     shutdown_spectrum_thread();
     shutdown_rig_thread();
   }
@@ -520,6 +539,7 @@ class Js8EngineImpl final : public Js8Engine {
     bool const rate_changed = rx_rate_ != buffer.format.sample_rate;
 
     if (first || realign || discontinuity || rate_changed) {
+      if (discontinuity) ++capture_discontinuities_;
       auto wall = aligned_now();
       if (stamped) {
         wall += std::chrono::duration_cast<SystemClock::duration>(
@@ -874,6 +894,13 @@ class Js8EngineImpl final : public Js8Engine {
     std::uint64_t session = 0;
     SteadyTimePoint enqueued_at{};
     std::int64_t oldest_frame = 0;
+    std::int64_t epoch_first_frame = 0;
+    std::int64_t utc_end_ms = 0;
+    std::uint64_t sequence = 0;
+    std::uint64_t discontinuities = 0;
+    std::size_t coalesced = 0;
+    std::size_t superseded_windows = 0;
+    std::uint64_t overlaps = 0;
   };
 
   struct SpectrumTask {
@@ -885,11 +912,36 @@ class Js8EngineImpl final : public Js8Engine {
     std::uint64_t epoch = 0;
   };
 
+  struct RecoveryRequest {
+    PrimaryDecodeResult primary;
+    DecodeParams timing_params;
+    SteadyTimePoint enhanced_deadline{};
+  };
+
   struct PendingEvent {
     events::Variant event;
     std::uint64_t session = 0;
     std::uint64_t epoch = 0;
+    std::int64_t capture_frame = -1;
+    SteadyTimePoint queued_at{};
+    std::uint64_t recovery_sequence = 0;
   };
+
+  bool uses_primary() const {
+    return config_.decode_execution == DecodeExecutionMode::PrimaryOnly ||
+           config_.decode_execution == DecodeExecutionMode::Tiered;
+  }
+
+  bool tiered_recovery_enabled() const {
+    return config_.decode_execution == DecodeExecutionMode::Tiered &&
+           (config_.enhanced_decode_budget_ms > 0 || config_.deep_decode_budget_ms > 0);
+  }
+
+  void discard_pending_recovery() {
+    if (!tiered_recovery_enabled()) return;
+    std::lock_guard lock(recovery_mutex_);
+    recovery_pending_.reset();
+  }
 
   // Invalidates asynchronous decode/spectrum work when a session ends.
   // Do not wait for the decode worker here: it may be processing a long
@@ -897,9 +949,11 @@ class Js8EngineImpl final : public Js8Engine {
   void invalidate_pending_work() {
     {
       std::lock_guard<std::mutex> lock(decode_mutex_);
+      invalidated_pending_requests_ += decode_queue_.size();
       decode_queue_.clear();
       decode_pressure_.store(false, std::memory_order_release);
     }
+    discard_pending_recovery();
     {
       std::lock_guard<std::mutex> lock(spectrum_mutex_);
       spectrum_queue_.clear();
@@ -961,9 +1015,11 @@ class Js8EngineImpl final : public Js8Engine {
     ++capture_epoch_;
     {
       std::lock_guard<std::mutex> lock(decode_mutex_);
+      invalidated_pending_requests_ += decode_queue_.size();
       decode_queue_.clear();
       decode_pressure_.store(false, std::memory_order_release);
     }
+    discard_pending_recovery();
     event_cv_.notify_all();
     std::fill(ring_.samples.begin(), ring_.samples.end(), 0);
 
@@ -974,6 +1030,8 @@ class Js8EngineImpl final : public Js8Engine {
 
     ring_.params.kin = offset;
     total_frames_ = offset;
+    epoch_first_frame_ = offset;
+    epoch_utc_minute_ms_ = detail::slot_clock::unix_ms(wall) - minute_phase;
     previous_position_ = offset;
 
     for (auto& slot : slots_) {
@@ -1089,8 +1147,14 @@ class Js8EngineImpl final : public Js8Engine {
     if (!any) return;
 
     fill_decode_metadata();
-    enqueue_decode(DecodeRequest{ring_.params, ring_drift_ms_, capture_epoch_, total_frames_,
-                                session});
+    DecodeRequest request{ring_.params, ring_drift_ms_, capture_epoch_, total_frames_, session};
+    if (uses_primary()) {
+      request.epoch_first_frame = epoch_first_frame_;
+      request.utc_end_ms = epoch_utc_minute_ms_ + request.frames_at_request * 1000 / kCaptureRate;
+      request.sequence = ++primary_sequence_;
+      request.discontinuities = capture_discontinuities_;
+    }
+    enqueue_decode(std::move(request));
   }
 
   bool tx_permitted() {
@@ -1359,27 +1423,30 @@ class Js8EngineImpl final : public Js8Engine {
     return true;
   }
 
-  int estimate_drift(DecodeState const& task, events::Decoded const& decoded) const {
+  int estimate_drift(DecodeParams const& params, std::int64_t drift_ms,
+                     events::Decoded const& decoded) const {
     const auto mode = submode_for_value(decoded.mode);
-    if (!mode) return static_cast<int>(task.drift_ms_at_capture);
+    if (!mode) return static_cast<int>(drift_ms);
 
     // These are the decoder's five timestamp origins in SubmodeId order.
     const std::array<int, 5> origins{
-        task.params.kposA, task.params.kposB, task.params.kposC,
-        task.params.kposE, task.params.kposI};
+        params.kposA, params.kposB, params.kposC, params.kposE, params.kposI};
     const int origin = origins.at(static_cast<std::size_t>(mode->id));
     return detail::slot_clock::suggested_drift_ms(
-        task.drift_ms_at_capture, origin, kCaptureRate,
+        drift_ms, origin, kCaptureRate,
         mode->start_delay_ms, mode->tx_seconds * 1000, decoded.xdt);
   }
 
   void emit_event(events::Variant const& event, std::uint64_t session,
-                  std::uint64_t epoch = 0, std::int64_t capture_frame = -1) {
+                  std::uint64_t epoch = 0, std::int64_t capture_frame = -1,
+                  std::uint64_t recovery_sequence = 0) {
     if (!callbacks_.on_event) return;
-    auto const current = [this, session, epoch, capture_frame] {
+    auto const current = [this, session, epoch, capture_frame, recovery_sequence] {
       return running_.load(std::memory_order_acquire) &&
              session == session_generation_.load(std::memory_order_acquire) &&
              (!epoch || epoch == capture_epoch_.load(std::memory_order_acquire)) &&
+             (!recovery_sequence ||
+              recovery_sequence == latest_recovery_sequence_.load(std::memory_order_acquire)) &&
              (capture_frame < 0 || total_frames_.load(std::memory_order_acquire) - capture_frame < kRingFrames);
     };
     if (!current()) return;
@@ -1391,9 +1458,13 @@ class Js8EngineImpl final : public Js8Engine {
       auto const discardable = [this](PendingEvent const& item) {
         return item.session != session_generation_.load(std::memory_order_acquire) ||
                (item.epoch && item.epoch != capture_epoch_.load(std::memory_order_acquire)) ||
+               (item.recovery_sequence &&
+                item.recovery_sequence != latest_recovery_sequence_.load(std::memory_order_acquire)) ||
                std::holds_alternative<events::Spectrum>(item.event) ||
                std::holds_alternative<events::SyncState>(item.event);
       };
+      auto const event_capture_frame = uses_primary() ?
+          capture_frame : -1;
       constexpr std::size_t kMaxPendingEvents = 128;
       if (std::holds_alternative<events::Spectrum>(event)) {
         auto old = std::find_if(event_queue_.begin(), event_queue_.end(),
@@ -1401,7 +1472,7 @@ class Js8EngineImpl final : public Js8Engine {
                                   return std::holds_alternative<events::Spectrum>(item.event);
                                 });
         if (old != event_queue_.end()) {
-          *old = PendingEvent{event, session, epoch};
+          *old = PendingEvent{event, session, epoch, event_capture_frame};
           return;
         }
       }
@@ -1422,7 +1493,12 @@ class Js8EngineImpl final : public Js8Engine {
           if (!current()) return;
         }
       }
-      event_queue_.push_back(PendingEvent{event, session, epoch});
+      PendingEvent pending{event, session, epoch, event_capture_frame};
+      pending.recovery_sequence = recovery_sequence;
+      if (auto const* frame = std::get_if<events::Decoded>(&event); frame && frame->primary) {
+        if (frame->primary_enqueue_to_frame_us) pending.queued_at = SteadyClock::now();
+      }
+      event_queue_.push_back(std::move(pending));
       if (event_dispatch_active_) return;
       event_dispatch_active_ = true;
       event_dispatch_thread_ = std::this_thread::get_id();
@@ -1444,7 +1520,16 @@ class Js8EngineImpl final : public Js8Engine {
       event_cv_.notify_all();
       if (!running_.load(std::memory_order_acquire) ||
           next.session != session_generation_.load(std::memory_order_acquire) ||
-          (next.epoch && next.epoch != capture_epoch_.load(std::memory_order_acquire))) continue;
+          (next.epoch && next.epoch != capture_epoch_.load(std::memory_order_acquire)) ||
+          (next.recovery_sequence &&
+           next.recovery_sequence != latest_recovery_sequence_.load(std::memory_order_acquire)) ||
+          (next.capture_frame >= 0 && total_frames_.load(std::memory_order_acquire) -
+               next.capture_frame >= kRingFrames)) continue;
+      if (next.queued_at != SteadyTimePoint{}) {
+        auto& frame = std::get<events::Decoded>(next.event);
+        frame.primary_event_queue_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            SteadyClock::now() - next.queued_at).count();
+      }
       try {
         callbacks_.on_event(next.event);
       } catch (...) {
@@ -1616,6 +1701,75 @@ class Js8EngineImpl final : public Js8Engine {
     if (decode_thread_.joinable()) decode_thread_.join();
   }
 
+  void shutdown_recovery_thread() {
+    if (!recovery_thread_.joinable()) return;
+    {
+      std::lock_guard lock(recovery_mutex_);
+      recovery_stop_ = true;
+      recovery_pending_.reset();
+    }
+    recovery_cv_.notify_one();
+    recovery_thread_.join();
+  }
+
+  bool recovery_current(DecodeCaptureIdentity const& identity) const {
+    return running_.load(std::memory_order_acquire) &&
+        identity.session == session_generation_.load(std::memory_order_acquire) &&
+        identity.epoch == capture_epoch_.load(std::memory_order_acquire) &&
+        identity.sequence == latest_recovery_sequence_.load(std::memory_order_acquire) &&
+        total_frames_.load(std::memory_order_acquire) - identity.first_sample < kRingFrames;
+  }
+
+  void enqueue_recovery(PrimaryDecodeResult primary, DecodeParams const& timing_params) {
+    if (primary.status != PrimaryCompletion::Complete) return;
+    if (config_.deep_decode_budget_ms == 0 &&
+        std::ranges::none_of(primary.submodes, [](auto const& output) {
+          return !output.unresolved.empty();
+        })) return;
+    auto const deadline = SteadyClock::now() + std::chrono::milliseconds(config_.enhanced_decode_budget_ms);
+    {
+      std::lock_guard lock(recovery_mutex_);
+      if (recovery_stop_ || !recovery_current(primary.snapshot->identity())) return;
+      recovery_pending_.emplace(RecoveryRequest{std::move(primary), timing_params, deadline});
+    }
+    recovery_cv_.notify_one();
+  }
+
+  void recovery_loop() {
+    for (;;) {
+      RecoveryRequest job;
+      {
+        std::unique_lock lock(recovery_mutex_);
+        recovery_cv_.wait(lock, [&] { return recovery_stop_ || recovery_pending_.has_value(); });
+        if (recovery_stop_) return;
+        job = std::move(*recovery_pending_);
+        recovery_pending_.reset();
+      }
+      auto const& snapshot = *job.primary.snapshot;
+      auto const& identity = snapshot.identity();
+      auto const canceled = [&] { return !recovery_current(identity); };
+      auto publish = [&](events::Decoded const& frame) {
+        auto output = frame;
+        output.drift_ms = estimate_drift(job.timing_params, snapshot.drift_ms(), output);
+        emit_event(events::Variant{std::move(output)}, identity.session, identity.epoch,
+                   identity.first_sample, identity.sequence);
+      };
+      std::optional<EnhancedDecodeResult> enhanced;
+      if (config_.enhanced_decode_budget_ms > 0) {
+        enhanced = recover_enhanced(job.primary, publish,
+            {canceled, [&] { return SteadyClock::now() < job.enhanced_deadline; }});
+      }
+      // Tier 3 is opportunistic: a superseded or budget-exhausted higher
+      // priority job cannot carry a deeper search into the next decode.
+      if (config_.deep_decode_budget_ms > 0 && !canceled() &&
+          (!enhanced || enhanced->status == EnhancedCompletion::Complete)) {
+        auto const deadline = SteadyClock::now() + std::chrono::milliseconds(config_.deep_decode_budget_ms);
+        recover_deep(job.primary, enhanced ? &*enhanced : nullptr, publish,
+                     {canceled, [&] { return SteadyClock::now() < deadline; }});
+      }
+    }
+  }
+
   void start_spectrum_thread() {
     spectrum_thread_ = std::thread([this]() { spectrum_loop(); });
   }
@@ -1637,32 +1791,25 @@ class Js8EngineImpl final : public Js8Engine {
     return end - (behind < 0 ? behind + kRingFrames : behind);
   }
 
-  static void merge_windows(DecodeRequest& next, DecodeRequest const& previous, int active) {
+  static int merge_windows(DecodeRequest& next, DecodeRequest const& previous, int active) {
     auto& into = next.params;
     auto const& older = previous.params;
-    struct Window {
-      int bit;
-      int DecodeParams::*position;
-      int DecodeParams::*size;
-    };
-    static constexpr Window windows[] = {
-        {1 << static_cast<int>(SubmodeId::A), &DecodeParams::kposA, &DecodeParams::kszA},
-        {1 << static_cast<int>(SubmodeId::B), &DecodeParams::kposB, &DecodeParams::kszB},
-        {1 << static_cast<int>(SubmodeId::C), &DecodeParams::kposC, &DecodeParams::kszC},
-        {1 << static_cast<int>(SubmodeId::E), &DecodeParams::kposE, &DecodeParams::kszE},
-        {1 << static_cast<int>(SubmodeId::I), &DecodeParams::kposI, &DecodeParams::kszI},
-    };
-    for (auto const& window : windows) {
+    int retained = 0;
+    for (std::size_t i = 0; i < kDecodeWindows.size(); ++i) {
+      auto const& window = kDecodeWindows[i];
+      int const bit = 1 << i;
       auto const start = absolute_window_start(previous.frames_at_request, older.*window.position);
-      if ((older.nsubmodes & active & window.bit) == 0 ||
+      if ((older.nsubmodes & active & bit) == 0 ||
           next.frames_at_request - start >= kRingFrames ||
-          (into.nsubmodes & window.bit) != 0) {
+          (into.nsubmodes & bit) != 0) {
         continue;
       }
       into.*window.position = older.*window.position;
       into.*window.size = older.*window.size;
-      into.nsubmodes |= window.bit;
+      into.nsubmodes |= bit;
+      retained |= bit;
     }
+    return retained;
   }
 
   void enqueue_decode(DecodeRequest snapshot) {
@@ -1671,21 +1818,33 @@ class Js8EngineImpl final : public Js8Engine {
       std::lock_guard<std::mutex> lock(decode_mutex_);
       if (!running_.load(std::memory_order_acquire) ||
           snapshot.session != session_generation_.load(std::memory_order_acquire)) return;
+      if (tiered_recovery_enabled())
+        latest_recovery_sequence_.store(snapshot.sequence, std::memory_order_release);
+      if (snapshot.sequence && config_.primary_decode_diagnostics) {
+        if (decode_active_.load(std::memory_order_acquire)) ++overlapping_requests_;
+        snapshot.overlaps = overlapping_requests_;
+      }
       if (decode_queue_.empty()) {
         decode_queue_.push_back(std::move(snapshot));
       } else {
-        if (snapshot.epoch == decode_queue_.back().epoch && snapshot.session == decode_queue_.back().session)
-          merge_windows(snapshot, decode_queue_.back(), active_submodes_.load());
+        auto const& previous = decode_queue_.back();
+        int retained = 0;
+        if (snapshot.epoch == previous.epoch && snapshot.session == previous.session)
+          retained = merge_windows(snapshot, previous, active_submodes_.load());
+        if (snapshot.sequence) {
+          snapshot.coalesced = previous.coalesced + 1;
+          snapshot.superseded_windows = previous.superseded_windows +
+              std::popcount(static_cast<unsigned>(previous.params.nsubmodes & ~retained));
+        }
         decode_queue_.back() = std::move(snapshot);
       }
       auto& queued = decode_queue_.back();
       queued.oldest_frame = queued.frames_at_request;
-      const std::array positions{queued.params.kposA, queued.params.kposB, queued.params.kposC,
-                                  queued.params.kposE, queued.params.kposI};
-      for (std::size_t bit = 0; bit < positions.size(); ++bit)
+      for (std::size_t bit = 0; bit < kDecodeWindows.size(); ++bit)
         if (queued.params.nsubmodes & (1 << bit))
           queued.oldest_frame = std::min(queued.oldest_frame,
-              absolute_window_start(queued.frames_at_request, positions[bit]));
+              absolute_window_start(queued.frames_at_request,
+                  queued.params.*kDecodeWindows[bit].position));
       decode_pressure_.store(true, std::memory_order_release);
     }
     decode_cv_.notify_one();
@@ -1717,50 +1876,92 @@ class Js8EngineImpl final : public Js8Engine {
   }
 
   void decode_loop() {
+    std::uint64_t overwritten_requests = 0;
+    std::uint64_t session_canceled = 0;
+    std::uint64_t epoch_canceled = 0;
+    bool const primary = uses_primary();
+    bool const diagnostics = primary && config_.primary_decode_diagnostics;
     for (;;) {
       DecodeRequest request;
+      std::size_t queue_depth = 0;
+      events::PrimarySchedulingStats stats;
+      struct ActiveDecode {
+        std::atomic<bool>* active;
+        ~ActiveDecode() { if (active) active->store(false, std::memory_order_release); }
+      } active{diagnostics ? &decode_active_ : nullptr};
       {
         std::unique_lock<std::mutex> lock(decode_mutex_);
         decode_cv_.wait(lock, [&]() {
           return decode_stop_ || !decode_queue_.empty();
         });
         if (decode_stop_) return;
+        queue_depth = decode_queue_.size();
+        if (diagnostics) stats.invalidated_pending_requests = invalidated_pending_requests_;
         request = std::move(decode_queue_.front());
         decode_queue_.pop_front();
+        if (active.active) active.active->store(true, std::memory_order_release);
         decode_pressure_.store(!decode_queue_.empty(), std::memory_order_release);
       }
       if (!running_.load(std::memory_order_acquire) ||
-          request.session != session_generation_.load(std::memory_order_acquire)) continue;
+          request.session != session_generation_.load(std::memory_order_acquire)) {
+        if (diagnostics) ++session_canceled;
+        continue;
+      }
 
+      auto const started = diagnostics ? SteadyClock::now() : SteadyTimePoint{};
+      auto elapsed_us = [](SteadyTimePoint from, SteadyTimePoint to) {
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(to - from).count());
+      };
+      auto const first = primary ? std::max(request.oldest_frame, request.epoch_first_frame) : 0;
+      auto const capture_frame = primary ? first : request.oldest_frame;
+      auto record_cancel = [&] {
+        if (!diagnostics) return;
+        if (!running_.load(std::memory_order_acquire) ||
+            request.session != session_generation_.load(std::memory_order_acquire)) ++session_canceled;
+        else if (request.epoch != capture_epoch_.load(std::memory_order_acquire)) ++epoch_canceled;
+        else if (total_frames_.load(std::memory_order_acquire) - capture_frame >= kRingFrames)
+          ++overwritten_requests;
+      };
       DecodeState task;
-      task.samples.resize(kRingFrames);
+      task.samples.resize(primary ? request.frames_at_request - first : kRingFrames);
       task.params = request.params;
       task.drift_ms_at_capture = request.drift_ms;
       bool stale = false;
       constexpr std::size_t kCopyChunk = 8192;
       // Copy in bounded chunks to avoid blocking the real-time capture
       // callback for an entire 720K-sample memcpy.
-      for (std::size_t offset = 0; offset < task.samples.size(); offset += kCopyChunk) {
+      for (std::size_t offset = 0; offset < task.samples.size();) {
         std::lock_guard<std::mutex> lock(capture_mutex_);
         if (!running_.load(std::memory_order_acquire) ||
             request.session != session_generation_.load(std::memory_order_acquire) ||
-            request.epoch != capture_epoch_ ||
-            total_frames_ - request.oldest_frame >= kRingFrames) {
+            request.epoch != capture_epoch_) {
           stale = true;
           break;
         }
-        std::size_t const n = std::min(kCopyChunk, task.samples.size() - offset);
-        std::copy_n(ring_.samples.begin() + static_cast<std::ptrdiff_t>(offset),
+        if (total_frames_ - capture_frame >= kRingFrames) {
+          stale = true;
+          break;
+        }
+        auto const ring_offset = (static_cast<std::size_t>(first) + offset) % kRingFrames;
+        std::size_t const n = std::min({kCopyChunk, task.samples.size() - offset,
+                                        kRingFrames - ring_offset});
+        std::copy_n(ring_.samples.begin() + static_cast<std::ptrdiff_t>(ring_offset),
                     n, task.samples.begin() + static_cast<std::ptrdiff_t>(offset));
+        offset += n;
       }
       if (stale || !running_.load(std::memory_order_acquire) ||
-          request.session != session_generation_.load(std::memory_order_acquire)) continue;
+          request.session != session_generation_.load(std::memory_order_acquire)) {
+        record_cancel();
+        continue;
+      }
 
       if (callbacks_.on_log) {
         char message[512];
         std::snprintf(message, sizeof(message),
-                      "Calling legacy_decode: nsubmodes=0x%x, freq_range=%d-%d Hz, "
+                      "Calling %s: nsubmodes=0x%x, freq_range=%d-%d Hz, "
                       "nfqso=%d Hz, sample_rate=%d, buffer_size=%zu, callback=%s",
+                      primary ? "decode_primary" : "legacy_decode",
                       task.params.nsubmodes, task.params.nfa, task.params.nfb,
                       task.params.nfqso, config_.sample_rate_hz, task.samples.size(),
                       callbacks_.on_event ? "SET" : "NULL");
@@ -1769,7 +1970,7 @@ class Js8EngineImpl final : public Js8Engine {
 
       DecodeControl control;
       control.cancel_requested = [this, session = request.session, epoch = request.epoch,
-                                  frame = request.oldest_frame] {
+                                  frame = capture_frame] {
         return !running_.load(std::memory_order_acquire) ||
             session != session_generation_.load(std::memory_order_acquire) ||
             epoch != capture_epoch_.load(std::memory_order_acquire) ||
@@ -1779,28 +1980,77 @@ class Js8EngineImpl final : public Js8Engine {
       control.optional_allowed = [this, deadline] {
         return !decode_pressure_.load(std::memory_order_acquire) && SteadyClock::now() < deadline;
       };
-      std::size_t const count = decode_with_control(task, [this, &task, session = request.session,
-                                                    epoch = request.epoch,
-                                                    frame = request.oldest_frame](events::Variant const& event) {
+      auto forward = [&](events::Variant const& event) {
         if (!running_.load(std::memory_order_acquire) ||
-            session != session_generation_.load(std::memory_order_acquire) ||
-            epoch != capture_epoch_.load(std::memory_order_acquire) ||
-            total_frames_.load(std::memory_order_acquire) - frame >= kRingFrames) return;
+            request.session != session_generation_.load(std::memory_order_acquire) ||
+            request.epoch != capture_epoch_.load(std::memory_order_acquire) ||
+            total_frames_.load(std::memory_order_acquire) - capture_frame >= kRingFrames) return;
         if (auto const* decoded = std::get_if<events::Decoded>(&event)) {
           auto out = *decoded;
-          out.drift_ms = estimate_drift(task, out);
+          out.drift_ms = estimate_drift(task.params, task.drift_ms_at_capture, out);
           out.capture_drift_ms = task.drift_ms_at_capture;
-          emit_event(events::Variant{std::move(out)}, session, epoch, frame);
+          if (diagnostics) {
+            out.primary_enqueue_to_frame_us = elapsed_us(request.enqueued_at, SteadyClock::now());
+            if (!stats.first_frame_us) stats.first_frame_us = *out.primary_enqueue_to_frame_us;
+          }
+          emit_event(events::Variant{std::move(out)}, request.session, request.epoch, capture_frame);
           return;
         }
-        emit_event(event, session, epoch, frame);
-      }, control);
+        if (diagnostics) {
+          if (auto const* finished = std::get_if<events::DecodeFinished>(&event)) {
+            auto out = *finished;
+            stats.completion_us = elapsed_us(request.enqueued_at, SteadyClock::now());
+            out.primary_scheduling = stats;
+            emit_event(events::Variant{std::move(out)}, request.session, request.epoch, capture_frame);
+            return;
+          }
+        }
+        emit_event(event, request.session, request.epoch, capture_frame);
+      };
+
+      std::size_t count = 0;
+      if (primary) {
+        auto params = request.params;
+        for (std::size_t i = 0; i < kDecodeWindows.size(); ++i) {
+          if ((params.nsubmodes & (1 << i)) == 0) continue;
+          auto const& window = kDecodeWindows[i];
+          auto const position = absolute_window_start(request.frames_at_request,
+                                                       params.*window.position);
+          params.*window.position = static_cast<int>(position - first);
+          params.*window.size = static_cast<int>(std::min<std::int64_t>(
+              params.*window.size, request.frames_at_request - position));
+          if (params.*window.position + params.*window.size <= 0)
+            params.nsubmodes &= ~(1 << i);
+        }
+        auto snapshot = DecodeSnapshot::create(std::move(task.samples), params,
+            {request.session, request.epoch, request.sequence, first, request.utc_end_ms},
+            task.drift_ms_at_capture);
+        if (diagnostics) {
+          stats.snapshot_sequence = request.sequence;
+          stats.queue_wait_us = elapsed_us(request.enqueued_at, started);
+          stats.snapshot_us = elapsed_us(started, SteadyClock::now());
+          stats.coalesced_requests = request.coalesced;
+          stats.superseded_windows = request.superseded_windows;
+          stats.capture_discontinuities = request.discontinuities;
+          stats.epoch_canceled_requests = epoch_canceled;
+          stats.session_canceled_requests = session_canceled;
+          stats.overwritten_requests = overwritten_requests;
+          stats.overlapping_requests = request.overlaps;
+          stats.queue_depth_at_dequeue = queue_depth;
+        }
+        auto result = decode_primary(std::move(snapshot), forward, control);
+        if (result.status == PrimaryCompletion::Canceled) record_cancel();
+        count = result.frames.size();
+        if (tiered_recovery_enabled()) enqueue_recovery(std::move(result), task.params);
+      } else {
+        count = decode_with_control(task, forward, control);
+      }
 
       if (callbacks_.on_log && running_.load(std::memory_order_acquire) &&
           request.session == session_generation_.load(std::memory_order_acquire)) {
         char message[256];
-        std::snprintf(message, sizeof(message), "legacy_decode returned: %zu decodes",
-                      count);
+        std::snprintf(message, sizeof(message), "%s returned: %zu decodes",
+                      primary ? "decode_primary" : "legacy_decode", count);
         log_info(message);
       }
     }
@@ -1853,6 +2103,10 @@ class Js8EngineImpl final : public Js8Engine {
   std::optional<SteadyTimePoint> expected_capture_at_;
   bool capture_delivery_timestamps_ = false;  // Protected by capture_mutex_.
   std::atomic<std::uint64_t> capture_epoch_{0};
+  std::int64_t epoch_first_frame_ = 0;
+  std::int64_t epoch_utc_minute_ms_ = 0;
+  std::uint64_t primary_sequence_ = 0;
+  std::uint64_t capture_discontinuities_ = 0;
 
   // Receive resampling. All members below are capture-thread only.
   dsp::Resampler rx_resampler_;
@@ -1933,7 +2187,17 @@ class Js8EngineImpl final : public Js8Engine {
   std::condition_variable decode_cv_;
   std::deque<DecodeRequest> decode_queue_;
   std::atomic<bool> decode_pressure_{false};
+  std::atomic<bool> decode_active_{false};
+  std::uint64_t overlapping_requests_ = 0;  // Protected by decode_mutex_.
+  std::uint64_t invalidated_pending_requests_ = 0;  // Protected by decode_mutex_.
   bool decode_stop_ = false;
+
+  std::thread recovery_thread_;
+  std::mutex recovery_mutex_;
+  std::condition_variable recovery_cv_;
+  std::optional<RecoveryRequest> recovery_pending_;
+  std::atomic<std::uint64_t> latest_recovery_sequence_{0};
+  bool recovery_stop_ = false;
 
   std::thread spectrum_thread_;
   std::mutex spectrum_mutex_;

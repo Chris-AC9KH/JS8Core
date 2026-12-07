@@ -4,7 +4,10 @@
 #include "js8core/decode_control.hpp"
 
 #include "js8core/decoder_state.hpp"
+#include "js8core/deep_decode.hpp"
 #include "js8core/engine.hpp"
+#include "js8core/enhanced_decode.hpp"
+#include "js8core/primary_decode.hpp"
 #include "js8core/protocol/costas.hpp"
 
 namespace js8core {

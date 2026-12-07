@@ -1,0 +1,2387 @@
+{
+  "baseline": {
+    "peak_rss_bytes": 110460928,
+    "wall_seconds": 25.88,
+    "process_cpu_seconds": 25.869999999999997,
+    "policies": {
+      "budget": {
+        "correct": 247,
+        "incorrect": 0,
+        "windows": 165,
+        "first_frame_us": {
+          "count": 129,
+          "p50": 24030,
+          "p95": 63921,
+          "p99": 65196,
+          "max": 65606
+        },
+        "completion_us": {
+          "count": 165,
+          "p50": 40949,
+          "p95": 217563,
+          "p99": 319009,
+          "max": 326520
+        },
+        "process_cpu_us": {
+          "count": 165,
+          "p50": 40952,
+          "p95": 217564,
+          "p99": 318995,
+          "max": 326516
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 6,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 249,
+          "window_us_when_attempted": {
+            "count": 119,
+            "p50": 9378,
+            "p95": 85709,
+            "p99": 109094,
+            "max": 111898
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "legacy": {
+        "correct": 247,
+        "incorrect": 0,
+        "windows": 165,
+        "first_frame_us": {
+          "count": 129,
+          "p50": 23956,
+          "p95": 64406,
+          "p99": 65632,
+          "max": 66527
+        },
+        "completion_us": {
+          "count": 165,
+          "p50": 40656,
+          "p95": 220902,
+          "p99": 395192,
+          "max": 410435
+        },
+        "process_cpu_us": {
+          "count": 165,
+          "p50": 40654,
+          "p95": 220902,
+          "p99": 395176,
+          "max": 410434
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 6,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 249,
+          "window_us_when_attempted": {
+            "count": 119,
+            "p50": 9242,
+            "p95": 84503,
+            "p99": 164560,
+            "max": 168738
+          }
+        },
+        "ordinary_bp_passes": null
+      }
+    }
+  },
+  "refactored": {
+    "peak_rss_bytes": 114737152,
+    "wall_seconds": 58.6,
+    "process_cpu_seconds": 58.55,
+    "policies": {
+      "budget": {
+        "correct": 247,
+        "incorrect": 0,
+        "windows": 165,
+        "first_frame_us": {
+          "count": 129,
+          "p50": 25115,
+          "p95": 67629,
+          "p99": 69540,
+          "max": 69628
+        },
+        "completion_us": {
+          "count": 165,
+          "p50": 42499,
+          "p95": 220365,
+          "p99": 322138,
+          "max": 325533
+        },
+        "process_cpu_us": {
+          "count": 165,
+          "p50": 42263,
+          "p95": 220302,
+          "p99": 322119,
+          "max": 325479
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 6,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 249,
+          "window_us_when_attempted": {
+            "count": 119,
+            "p50": 9450,
+            "p95": 83616,
+            "p99": 107521,
+            "max": 111692
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "legacy": {
+        "correct": 247,
+        "incorrect": 0,
+        "windows": 165,
+        "first_frame_us": {
+          "count": 129,
+          "p50": 24491,
+          "p95": 65533,
+          "p99": 66156,
+          "max": 67162
+        },
+        "completion_us": {
+          "count": 165,
+          "p50": 41671,
+          "p95": 218127,
+          "p99": 403072,
+          "max": 426575
+        },
+        "process_cpu_us": {
+          "count": 165,
+          "p50": 41671,
+          "p95": 218086,
+          "p99": 403060,
+          "max": 425396
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 6,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 249,
+          "window_us_when_attempted": {
+            "count": 119,
+            "p50": 9469,
+            "p95": 84054,
+            "p99": 171083,
+            "max": 183044
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "primary": {
+        "correct": 239,
+        "incorrect": 0,
+        "windows": 165,
+        "first_frame_us": {
+          "count": 125,
+          "p50": 7223,
+          "p95": 15300,
+          "p99": 16397,
+          "max": 16407
+        },
+        "completion_us": {
+          "count": 165,
+          "p50": 24361,
+          "p95": 147243,
+          "p99": 327858,
+          "max": 331345
+        },
+        "process_cpu_us": {
+          "count": 165,
+          "p50": 24361,
+          "p95": 147236,
+          "p99": 327829,
+          "max": 331342
+        },
+        "unresolved": 78,
+        "reports_by_path": {
+          "secondary": 6,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": {
+          "acquire": {
+            "count": 165,
+            "p50": 14071,
+            "p95": 45053,
+            "p99": 45531,
+            "max": 45783
+          },
+          "fine": {
+            "count": 165,
+            "p50": 1248,
+            "p95": 9415,
+            "p99": 16080,
+            "max": 16467
+          },
+          "demap": {
+            "count": 165,
+            "p50": 1338,
+            "p95": 5651,
+            "p99": 9729,
+            "max": 9909
+          },
+          "bp": {
+            "count": 165,
+            "p50": 1042,
+            "p95": 7279,
+            "p99": 18754,
+            "max": 20687
+          },
+          "sic": {
+            "count": 165,
+            "p50": 7144,
+            "p95": 89966,
+            "p99": 249078,
+            "max": 253423
+          },
+          "handoff": {
+            "count": 165,
+            "p50": 6,
+            "p95": 35,
+            "p99": 49,
+            "max": 83
+          }
+        },
+        "timing_refinement": {
+          "attempts": 253,
+          "window_us_when_attempted": {
+            "count": 119,
+            "p50": 9463,
+            "p95": 104894,
+            "p99": 188983,
+            "max": 193697
+          }
+        },
+        "ordinary_bp_passes": [
+          {
+            "pass": 1,
+            "attempts": 883,
+            "accepted_codewords": 269,
+            "total_us": 57569
+          },
+          {
+            "pass": 2,
+            "attempts": 614,
+            "accepted_codewords": 7,
+            "total_us": 79508
+          },
+          {
+            "pass": 3,
+            "attempts": 607,
+            "accepted_codewords": 0,
+            "total_us": 48356
+          },
+          {
+            "pass": 4,
+            "attempts": 607,
+            "accepted_codewords": 0,
+            "total_us": 71435
+          },
+          {
+            "pass": 5,
+            "attempts": 140,
+            "accepted_codewords": 6,
+            "total_us": 104722
+          }
+        ]
+      },
+      "primary-grid": {
+        "correct": 206,
+        "incorrect": 0,
+        "windows": 165,
+        "first_frame_us": {
+          "count": 125,
+          "p50": 7212,
+          "p95": 15415,
+          "p99": 16118,
+          "max": 16353
+        },
+        "completion_us": {
+          "count": 165,
+          "p50": 18631,
+          "p95": 80312,
+          "p99": 143735,
+          "max": 147414
+        },
+        "process_cpu_us": {
+          "count": 165,
+          "p50": 18631,
+          "p95": 80307,
+          "p99": 143734,
+          "max": 147415
+        },
+        "unresolved": 89,
+        "reports_by_path": {
+          "secondary": 6,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": {
+          "acquire": {
+            "count": 165,
+            "p50": 14109,
+            "p95": 45014,
+            "p99": 45348,
+            "max": 45572
+          },
+          "fine": {
+            "count": 165,
+            "p50": 1445,
+            "p95": 9915,
+            "p99": 16311,
+            "max": 16893
+          },
+          "demap": {
+            "count": 165,
+            "p50": 1529,
+            "p95": 6061,
+            "p99": 9828,
+            "max": 10300
+          },
+          "bp": {
+            "count": 165,
+            "p50": 1366,
+            "p95": 10265,
+            "p99": 20355,
+            "max": 23252
+          },
+          "sic": {
+            "count": 165,
+            "p50": 2069,
+            "p95": 22155,
+            "p99": 59244,
+            "max": 59667
+          },
+          "handoff": {
+            "count": 165,
+            "p50": 6,
+            "p95": 36,
+            "p99": 117,
+            "max": 188
+          }
+        },
+        "timing_refinement": {
+          "attempts": 0,
+          "window_us_when_attempted": null
+        },
+        "ordinary_bp_passes": [
+          {
+            "pass": 1,
+            "attempts": 919,
+            "accepted_codewords": 302,
+            "total_us": 60893
+          },
+          {
+            "pass": 2,
+            "attempts": 617,
+            "accepted_codewords": 12,
+            "total_us": 94834
+          },
+          {
+            "pass": 3,
+            "attempts": 605,
+            "accepted_codewords": 0,
+            "total_us": 48486
+          },
+          {
+            "pass": 4,
+            "attempts": 605,
+            "accepted_codewords": 0,
+            "total_us": 73842
+          },
+          {
+            "pass": 5,
+            "attempts": 189,
+            "accepted_codewords": 10,
+            "total_us": 140162
+          }
+        ]
+      },
+      "primary-no-secondary": {
+        "correct": 233,
+        "incorrect": 0,
+        "windows": 165,
+        "first_frame_us": {
+          "count": 119,
+          "p50": 6728,
+          "p95": 14981,
+          "p99": 15800,
+          "max": 15883
+        },
+        "completion_us": {
+          "count": 165,
+          "p50": 22962,
+          "p95": 146594,
+          "p99": 323622,
+          "max": 329087
+        },
+        "process_cpu_us": {
+          "count": 165,
+          "p50": 22962,
+          "p95": 146594,
+          "p99": 323609,
+          "max": 328976
+        },
+        "unresolved": 72,
+        "reports_by_path": {
+          "secondary": 0,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": {
+          "acquire": {
+            "count": 165,
+            "p50": 13122,
+            "p95": 43797,
+            "p99": 44371,
+            "max": 44603
+          },
+          "fine": {
+            "count": 165,
+            "p50": 1102,
+            "p95": 8986,
+            "p99": 15627,
+            "max": 16018
+          },
+          "demap": {
+            "count": 165,
+            "p50": 1103,
+            "p95": 5451,
+            "p99": 9469,
+            "max": 9625
+          },
+          "bp": {
+            "count": 165,
+            "p50": 986,
+            "p95": 6870,
+            "p99": 18526,
+            "max": 20537
+          },
+          "sic": {
+            "count": 165,
+            "p50": 7034,
+            "p95": 87603,
+            "p99": 247312,
+            "max": 252388
+          },
+          "handoff": {
+            "count": 165,
+            "p50": 6,
+            "p95": 36,
+            "p99": 48,
+            "max": 85
+          }
+        },
+        "timing_refinement": {
+          "attempts": 253,
+          "window_us_when_attempted": {
+            "count": 119,
+            "p50": 9566,
+            "p95": 110442,
+            "p99": 187489,
+            "max": 191570
+          }
+        },
+        "ordinary_bp_passes": [
+          {
+            "pass": 1,
+            "attempts": 832,
+            "accepted_codewords": 262,
+            "total_us": 53712
+          },
+          {
+            "pass": 2,
+            "attempts": 570,
+            "accepted_codewords": 7,
+            "total_us": 73635
+          },
+          {
+            "pass": 3,
+            "attempts": 563,
+            "accepted_codewords": 0,
+            "total_us": 44987
+          },
+          {
+            "pass": 4,
+            "attempts": 563,
+            "accepted_codewords": 0,
+            "total_us": 66925
+          },
+          {
+            "pass": 5,
+            "attempts": 140,
+            "accepted_codewords": 6,
+            "total_us": 104824
+          }
+        ]
+      },
+      "primary-undamped": {
+        "correct": 239,
+        "incorrect": 0,
+        "windows": 165,
+        "first_frame_us": {
+          "count": 125,
+          "p50": 7203,
+          "p95": 15267,
+          "p99": 16462,
+          "max": 17480
+        },
+        "completion_us": {
+          "count": 165,
+          "p50": 24165,
+          "p95": 149227,
+          "p99": 334563,
+          "max": 344139
+        },
+        "process_cpu_us": {
+          "count": 165,
+          "p50": 24166,
+          "p95": 149204,
+          "p99": 334541,
+          "max": 344136
+        },
+        "unresolved": 74,
+        "reports_by_path": {
+          "secondary": 6,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": {
+          "acquire": {
+            "count": 165,
+            "p50": 14081,
+            "p95": 45217,
+            "p99": 45567,
+            "max": 46542
+          },
+          "fine": {
+            "count": 165,
+            "p50": 1274,
+            "p95": 9482,
+            "p99": 16047,
+            "max": 16558
+          },
+          "demap": {
+            "count": 165,
+            "p50": 1332,
+            "p95": 5719,
+            "p99": 9716,
+            "max": 9910
+          },
+          "bp": {
+            "count": 165,
+            "p50": 1025,
+            "p95": 7225,
+            "p99": 20704,
+            "max": 20772
+          },
+          "sic": {
+            "count": 165,
+            "p50": 7165,
+            "p95": 87702,
+            "p99": 255539,
+            "max": 265764
+          },
+          "handoff": {
+            "count": 165,
+            "p50": 6,
+            "p95": 37,
+            "p99": 67,
+            "max": 84
+          }
+        },
+        "timing_refinement": {
+          "attempts": 253,
+          "window_us_when_attempted": {
+            "count": 119,
+            "p50": 9447,
+            "p95": 111035,
+            "p99": 194780,
+            "max": 205479
+          }
+        },
+        "ordinary_bp_passes": [
+          {
+            "pass": 1,
+            "attempts": 883,
+            "accepted_codewords": 270,
+            "total_us": 59060
+          },
+          {
+            "pass": 2,
+            "attempts": 613,
+            "accepted_codewords": 6,
+            "total_us": 89674
+          },
+          {
+            "pass": 3,
+            "attempts": 607,
+            "accepted_codewords": 0,
+            "total_us": 46999
+          },
+          {
+            "pass": 4,
+            "attempts": 607,
+            "accepted_codewords": 0,
+            "total_us": 68749
+          },
+          {
+            "pass": 5,
+            "attempts": 140,
+            "accepted_codewords": 6,
+            "total_us": 104509
+          }
+        ]
+      },
+      "primary-fixed-filter": {
+        "correct": 240,
+        "incorrect": 0,
+        "windows": 165,
+        "first_frame_us": {
+          "count": 125,
+          "p50": 7862,
+          "p95": 17675,
+          "p99": 18647,
+          "max": 18681
+        },
+        "completion_us": {
+          "count": 165,
+          "p50": 25887,
+          "p95": 135186,
+          "p99": 264476,
+          "max": 267770
+        },
+        "process_cpu_us": {
+          "count": 165,
+          "p50": 25882,
+          "p95": 135187,
+          "p99": 264466,
+          "max": 267755
+        },
+        "unresolved": 72,
+        "reports_by_path": {
+          "secondary": 6,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": {
+          "acquire": {
+            "count": 165,
+            "p50": 14006,
+            "p95": 44907,
+            "p99": 45413,
+            "max": 45559
+          },
+          "fine": {
+            "count": 165,
+            "p50": 1052,
+            "p95": 5433,
+            "p99": 9982,
+            "max": 10031
+          },
+          "demap": {
+            "count": 165,
+            "p50": 1072,
+            "p95": 3669,
+            "p99": 6065,
+            "max": 6180
+          },
+          "bp": {
+            "count": 165,
+            "p50": 1021,
+            "p95": 5276,
+            "p99": 12165,
+            "max": 18351
+          },
+          "sic": {
+            "count": 165,
+            "p50": 7046,
+            "p95": 87856,
+            "p99": 193042,
+            "max": 199687
+          },
+          "handoff": {
+            "count": 165,
+            "p50": 6,
+            "p95": 34,
+            "p99": 39,
+            "max": 40
+          }
+        },
+        "timing_refinement": {
+          "attempts": 233,
+          "window_us_when_attempted": {
+            "count": 119,
+            "p50": 9054,
+            "p95": 83733,
+            "p99": 146482,
+            "max": 153198
+          }
+        },
+        "ordinary_bp_passes": [
+          {
+            "pass": 1,
+            "attempts": 756,
+            "accepted_codewords": 242,
+            "total_us": 47146
+          },
+          {
+            "pass": 2,
+            "attempts": 514,
+            "accepted_codewords": 3,
+            "total_us": 66558
+          },
+          {
+            "pass": 3,
+            "attempts": 511,
+            "accepted_codewords": 0,
+            "total_us": 40942
+          },
+          {
+            "pass": 4,
+            "attempts": 511,
+            "accepted_codewords": 0,
+            "total_us": 65248
+          },
+          {
+            "pass": 5,
+            "attempts": 112,
+            "accepted_codewords": 4,
+            "total_us": 83802
+          }
+        ]
+      }
+    },
+    "primary_by_mode": {
+      "A": {
+        "correct": 54,
+        "incorrect": 0,
+        "windows": 33,
+        "first_frame_us": {
+          "count": 24,
+          "p50": 8055.0,
+          "p95": 8209,
+          "p99": 8228,
+          "max": 8228
+        },
+        "completion_us": {
+          "count": 33,
+          "p50": 36050,
+          "p95": 151366,
+          "p99": 152462,
+          "max": 152462
+        },
+        "process_cpu_us": {
+          "count": 33,
+          "p50": 36032,
+          "p95": 151334,
+          "p99": 152463,
+          "max": 152463
+        },
+        "unresolved": 17,
+        "reports_by_path": {
+          "secondary": 0,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": {
+          "acquire": {
+            "count": 33,
+            "p50": 15801,
+            "p95": 24116,
+            "p99": 24186,
+            "max": 24186
+          },
+          "fine": {
+            "count": 33,
+            "p50": 3123,
+            "p95": 9710,
+            "p99": 10640,
+            "max": 10640
+          },
+          "demap": {
+            "count": 33,
+            "p50": 2162,
+            "p95": 6744,
+            "p99": 7414,
+            "max": 7414
+          },
+          "bp": {
+            "count": 33,
+            "p50": 2620,
+            "p95": 18754,
+            "p99": 20687,
+            "max": 20687
+          },
+          "sic": {
+            "count": 33,
+            "p50": 12986,
+            "p95": 90193,
+            "p99": 90975,
+            "max": 90975
+          },
+          "handoff": {
+            "count": 33,
+            "p50": 11,
+            "p95": 13,
+            "p99": 14,
+            "max": 14
+          }
+        },
+        "timing_refinement": {
+          "attempts": 57,
+          "window_us_when_attempted": {
+            "count": 24,
+            "p50": 14292.5,
+            "p95": 67785,
+            "p99": 68751,
+            "max": 68751
+          }
+        },
+        "ordinary_bp_passes": [
+          {
+            "pass": 1,
+            "attempts": 315,
+            "accepted_codewords": 57,
+            "total_us": 24594
+          },
+          {
+            "pass": 2,
+            "attempts": 258,
+            "accepted_codewords": 0,
+            "total_us": 37278
+          },
+          {
+            "pass": 3,
+            "attempts": 258,
+            "accepted_codewords": 0,
+            "total_us": 25174
+          },
+          {
+            "pass": 4,
+            "attempts": 258,
+            "accepted_codewords": 0,
+            "total_us": 34437
+          },
+          {
+            "pass": 5,
+            "attempts": 35,
+            "accepted_codewords": 1,
+            "total_us": 27963
+          }
+        ]
+      },
+      "B": {
+        "correct": 54,
+        "incorrect": 0,
+        "windows": 33,
+        "first_frame_us": {
+          "count": 27,
+          "p50": 7225,
+          "p95": 7319,
+          "p99": 7592,
+          "max": 7592
+        },
+        "completion_us": {
+          "count": 33,
+          "p50": 28054,
+          "p95": 96822,
+          "p99": 97041,
+          "max": 97041
+        },
+        "process_cpu_us": {
+          "count": 33,
+          "p50": 28042,
+          "p95": 96806,
+          "p99": 97041,
+          "max": 97041
+        },
+        "unresolved": 9,
+        "reports_by_path": {
+          "secondary": 0,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": {
+          "acquire": {
+            "count": 33,
+            "p50": 14378,
+            "p95": 21658,
+            "p99": 21910,
+            "max": 21910
+          },
+          "fine": {
+            "count": 33,
+            "p50": 1128,
+            "p95": 3291,
+            "p99": 3324,
+            "max": 3324
+          },
+          "demap": {
+            "count": 33,
+            "p50": 1068,
+            "p95": 3214,
+            "p99": 3243,
+            "max": 3243
+          },
+          "bp": {
+            "count": 33,
+            "p50": 505,
+            "p95": 5555,
+            "p99": 7167,
+            "max": 7167
+          },
+          "sic": {
+            "count": 33,
+            "p50": 10965,
+            "p95": 61927,
+            "p99": 63567,
+            "max": 63567
+          },
+          "handoff": {
+            "count": 33,
+            "p50": 6,
+            "p95": 8,
+            "p99": 9,
+            "max": 9
+          }
+        },
+        "timing_refinement": {
+          "attempts": 60,
+          "window_us_when_attempted": {
+            "count": 27,
+            "p50": 17225,
+            "p95": 49610,
+            "p99": 51313,
+            "max": 51313
+          }
+        },
+        "ordinary_bp_passes": [
+          {
+            "pass": 1,
+            "attempts": 140,
+            "accepted_codewords": 60,
+            "total_us": 6308
+          },
+          {
+            "pass": 2,
+            "attempts": 80,
+            "accepted_codewords": 0,
+            "total_us": 8823
+          },
+          {
+            "pass": 3,
+            "attempts": 80,
+            "accepted_codewords": 0,
+            "total_us": 5516
+          },
+          {
+            "pass": 4,
+            "attempts": 80,
+            "accepted_codewords": 0,
+            "total_us": 7581
+          },
+          {
+            "pass": 5,
+            "attempts": 16,
+            "accepted_codewords": 0,
+            "total_us": 11952
+          }
+        ]
+      },
+      "C": {
+        "correct": 51,
+        "incorrect": 0,
+        "windows": 33,
+        "first_frame_us": {
+          "count": 27,
+          "p50": 4373,
+          "p95": 4443,
+          "p99": 4456,
+          "max": 4456
+        },
+        "completion_us": {
+          "count": 33,
+          "p50": 14214,
+          "p95": 35827,
+          "p99": 36120,
+          "max": 36120
+        },
+        "process_cpu_us": {
+          "count": 33,
+          "p50": 14215,
+          "p95": 35829,
+          "p99": 36120,
+          "max": 36120
+        },
+        "unresolved": 7,
+        "reports_by_path": {
+          "secondary": 0,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": {
+          "acquire": {
+            "count": 33,
+            "p50": 8561,
+            "p95": 12985,
+            "p99": 13067,
+            "max": 13067
+          },
+          "fine": {
+            "count": 33,
+            "p50": 792,
+            "p95": 1678,
+            "p99": 1933,
+            "max": 1933
+          },
+          "demap": {
+            "count": 33,
+            "p50": 1092,
+            "p95": 2345,
+            "p99": 2562,
+            "max": 2562
+          },
+          "bp": {
+            "count": 33,
+            "p50": 206,
+            "p95": 4420,
+            "p99": 4732,
+            "max": 4732
+          },
+          "sic": {
+            "count": 33,
+            "p50": 3544,
+            "p95": 13996,
+            "p99": 14109,
+            "max": 14109
+          },
+          "handoff": {
+            "count": 33,
+            "p50": 4,
+            "p95": 4,
+            "p99": 4,
+            "max": 4
+          }
+        },
+        "timing_refinement": {
+          "attempts": 48,
+          "window_us_when_attempted": {
+            "count": 27,
+            "p50": 2452,
+            "p95": 9422,
+            "p99": 9543,
+            "max": 9543
+          }
+        },
+        "ordinary_bp_passes": [
+          {
+            "pass": 1,
+            "attempts": 95,
+            "accepted_codewords": 53,
+            "total_us": 5476
+          },
+          {
+            "pass": 2,
+            "attempts": 42,
+            "accepted_codewords": 3,
+            "total_us": 7212
+          },
+          {
+            "pass": 3,
+            "attempts": 39,
+            "accepted_codewords": 0,
+            "total_us": 2820
+          },
+          {
+            "pass": 4,
+            "attempts": 39,
+            "accepted_codewords": 0,
+            "total_us": 3493
+          },
+          {
+            "pass": 5,
+            "attempts": 12,
+            "accepted_codewords": 0,
+            "total_us": 9216
+          }
+        ]
+      },
+      "E": {
+        "correct": 54,
+        "incorrect": 0,
+        "windows": 33,
+        "first_frame_us": {
+          "count": 24,
+          "p50": 15204.0,
+          "p95": 16397,
+          "p99": 16407,
+          "max": 16407
+        },
+        "completion_us": {
+          "count": 33,
+          "p50": 67426,
+          "p95": 327858,
+          "p99": 331345,
+          "max": 331345
+        },
+        "process_cpu_us": {
+          "count": 33,
+          "p50": 67426,
+          "p95": 327829,
+          "p99": 331342,
+          "max": 331342
+        },
+        "unresolved": 34,
+        "reports_by_path": {
+          "secondary": 0,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": {
+          "acquire": {
+            "count": 33,
+            "p50": 30167,
+            "p95": 45531,
+            "p99": 45783,
+            "max": 45783
+          },
+          "fine": {
+            "count": 33,
+            "p50": 3439,
+            "p95": 16080,
+            "p99": 16467,
+            "max": 16467
+          },
+          "demap": {
+            "count": 33,
+            "p50": 2095,
+            "p95": 9729,
+            "p99": 9909,
+            "max": 9909
+          },
+          "bp": {
+            "count": 33,
+            "p50": 3233,
+            "p95": 7494,
+            "p99": 13785,
+            "max": 13785
+          },
+          "sic": {
+            "count": 33,
+            "p50": 29238,
+            "p95": 249078,
+            "p99": 253423,
+            "max": 253423
+          },
+          "handoff": {
+            "count": 33,
+            "p50": 33,
+            "p95": 49,
+            "p99": 83,
+            "max": 83
+          }
+        },
+        "timing_refinement": {
+          "attempts": 65,
+          "window_us_when_attempted": {
+            "count": 24,
+            "p50": 33218.0,
+            "p95": 188983,
+            "p99": 193697,
+            "max": 193697
+          }
+        },
+        "ordinary_bp_passes": [
+          {
+            "pass": 1,
+            "attempts": 283,
+            "accepted_codewords": 68,
+            "total_us": 18738
+          },
+          {
+            "pass": 2,
+            "attempts": 215,
+            "accepted_codewords": 4,
+            "total_us": 21768
+          },
+          {
+            "pass": 3,
+            "attempts": 211,
+            "accepted_codewords": 0,
+            "total_us": 13718
+          },
+          {
+            "pass": 4,
+            "attempts": 211,
+            "accepted_codewords": 0,
+            "total_us": 24284
+          },
+          {
+            "pass": 5,
+            "attempts": 68,
+            "accepted_codewords": 4,
+            "total_us": 49543
+          }
+        ]
+      },
+      "I": {
+        "correct": 26,
+        "incorrect": 0,
+        "windows": 33,
+        "first_frame_us": {
+          "count": 23,
+          "p50": 3491,
+          "p95": 5640,
+          "p99": 5926,
+          "max": 5926
+        },
+        "completion_us": {
+          "count": 33,
+          "p50": 10058,
+          "p95": 17198,
+          "p99": 18325,
+          "max": 18325
+        },
+        "process_cpu_us": {
+          "count": 33,
+          "p50": 10058,
+          "p95": 17198,
+          "p99": 18303,
+          "max": 18303
+        },
+        "unresolved": 11,
+        "reports_by_path": {
+          "secondary": 6,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": {
+          "acquire": {
+            "count": 33,
+            "p50": 6691,
+            "p95": 10147,
+            "p99": 10345,
+            "max": 10345
+          },
+          "fine": {
+            "count": 33,
+            "p50": 640,
+            "p95": 1397,
+            "p99": 1450,
+            "max": 1450
+          },
+          "demap": {
+            "count": 33,
+            "p50": 689,
+            "p95": 1534,
+            "p99": 1536,
+            "max": 1536
+          },
+          "bp": {
+            "count": 33,
+            "p50": 116,
+            "p95": 1864,
+            "p99": 2252,
+            "max": 2252
+          },
+          "sic": {
+            "count": 33,
+            "p50": 1954,
+            "p95": 4013,
+            "p99": 4066,
+            "max": 4066
+          },
+          "handoff": {
+            "count": 33,
+            "p50": 3,
+            "p95": 3,
+            "p99": 3,
+            "max": 3
+          }
+        },
+        "timing_refinement": {
+          "attempts": 23,
+          "window_us_when_attempted": {
+            "count": 17,
+            "p50": 1249,
+            "p95": 2463,
+            "p99": 2463,
+            "max": 2463
+          }
+        },
+        "ordinary_bp_passes": [
+          {
+            "pass": 1,
+            "attempts": 50,
+            "accepted_codewords": 31,
+            "total_us": 2453
+          },
+          {
+            "pass": 2,
+            "attempts": 19,
+            "accepted_codewords": 0,
+            "total_us": 4427
+          },
+          {
+            "pass": 3,
+            "attempts": 19,
+            "accepted_codewords": 0,
+            "total_us": 1128
+          },
+          {
+            "pass": 4,
+            "attempts": 19,
+            "accepted_codewords": 0,
+            "total_us": 1640
+          },
+          {
+            "pass": 5,
+            "attempts": 9,
+            "accepted_codewords": 1,
+            "total_us": 6048
+          }
+        ]
+      }
+    }
+  },
+  "strategies": {
+    "peak_rss_bytes": 114294784,
+    "wall_seconds": 47.17,
+    "process_cpu_seconds": 47.14,
+    "policies": {
+      "legacy": {
+        "correct": 82,
+        "incorrect": 0,
+        "windows": 45,
+        "first_frame_us": {
+          "count": 43,
+          "p50": 24401,
+          "p95": 64437,
+          "p99": 73754,
+          "max": 73754
+        },
+        "completion_us": {
+          "count": 45,
+          "p50": 51096,
+          "p95": 269308,
+          "p99": 406086,
+          "max": 406086
+        },
+        "process_cpu_us": {
+          "count": 45,
+          "p50": 51094,
+          "p95": 269249,
+          "p99": 406001,
+          "max": 406001
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 2,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 81,
+          "window_us_when_attempted": {
+            "count": 39,
+            "p50": 9683,
+            "p95": 87915,
+            "p99": 172216,
+            "max": 172216
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "no-iterative": {
+        "correct": 82,
+        "incorrect": 0,
+        "windows": 45,
+        "first_frame_us": {
+          "count": 43,
+          "p50": 24265,
+          "p95": 64547,
+          "p99": 66651,
+          "max": 66651
+        },
+        "completion_us": {
+          "count": 45,
+          "p50": 51270,
+          "p95": 269013,
+          "p99": 405366,
+          "max": 405366
+        },
+        "process_cpu_us": {
+          "count": 45,
+          "p50": 51235,
+          "p95": 268952,
+          "p99": 405348,
+          "max": 405348
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 2,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 81,
+          "window_us_when_attempted": {
+            "count": 39,
+            "p50": 9822,
+            "p95": 89190,
+            "p99": 173023,
+            "max": 173023
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "no-coherent-sequence": {
+        "correct": 81,
+        "incorrect": 0,
+        "windows": 45,
+        "first_frame_us": {
+          "count": 42,
+          "p50": 24342.0,
+          "p95": 64137,
+          "p99": 65454,
+          "max": 65454
+        },
+        "completion_us": {
+          "count": 45,
+          "p50": 50506,
+          "p95": 266793,
+          "p99": 405041,
+          "max": 405041
+        },
+        "process_cpu_us": {
+          "count": 45,
+          "p50": 50511,
+          "p95": 266739,
+          "p99": 404982,
+          "max": 404982
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 2,
+          "tracking": 0,
+          "iterative": 1,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 81,
+          "window_us_when_attempted": {
+            "count": 39,
+            "p50": 9385,
+            "p95": 85988,
+            "p99": 171130,
+            "max": 171130
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "no-whitening": {
+        "correct": 82,
+        "incorrect": 0,
+        "windows": 45,
+        "first_frame_us": {
+          "count": 43,
+          "p50": 24296,
+          "p95": 64366,
+          "p99": 65283,
+          "max": 65283
+        },
+        "completion_us": {
+          "count": 45,
+          "p50": 50509,
+          "p95": 267297,
+          "p99": 408223,
+          "max": 408223
+        },
+        "process_cpu_us": {
+          "count": 45,
+          "p50": 50498,
+          "p95": 267228,
+          "p99": 407871,
+          "max": 407871
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 2,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 81,
+          "window_us_when_attempted": {
+            "count": 39,
+            "p50": 9315,
+            "p95": 86748,
+            "p99": 173338,
+            "max": 173338
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "no-coherent-likelihood": {
+        "correct": 82,
+        "incorrect": 0,
+        "windows": 45,
+        "first_frame_us": {
+          "count": 43,
+          "p50": 24370,
+          "p95": 64221,
+          "p99": 64796,
+          "max": 64796
+        },
+        "completion_us": {
+          "count": 45,
+          "p50": 50879,
+          "p95": 233555,
+          "p99": 401758,
+          "max": 401758
+        },
+        "process_cpu_us": {
+          "count": 45,
+          "p50": 50864,
+          "p95": 233518,
+          "p99": 401705,
+          "max": 401705
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 2,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 81,
+          "window_us_when_attempted": {
+            "count": 39,
+            "p50": 9321,
+            "p95": 88497,
+            "p99": 170521,
+            "max": 170521
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "no-ldpc-rescue": {
+        "correct": 82,
+        "incorrect": 0,
+        "windows": 45,
+        "first_frame_us": {
+          "count": 43,
+          "p50": 24552,
+          "p95": 63972,
+          "p99": 64648,
+          "max": 64648
+        },
+        "completion_us": {
+          "count": 45,
+          "p50": 50910,
+          "p95": 268235,
+          "p99": 399780,
+          "max": 399780
+        },
+        "process_cpu_us": {
+          "count": 45,
+          "p50": 50904,
+          "p95": 268225,
+          "p99": 399674,
+          "max": 399674
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 2,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 81,
+          "window_us_when_attempted": {
+            "count": 39,
+            "p50": 9591,
+            "p95": 84671,
+            "p99": 170608,
+            "max": 170608
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "no-aided": {
+        "correct": 82,
+        "incorrect": 0,
+        "windows": 45,
+        "first_frame_us": {
+          "count": 43,
+          "p50": 24429,
+          "p95": 64381,
+          "p99": 64957,
+          "max": 64957
+        },
+        "completion_us": {
+          "count": 45,
+          "p50": 50764,
+          "p95": 272868,
+          "p99": 404511,
+          "max": 404511
+        },
+        "process_cpu_us": {
+          "count": 45,
+          "p50": 50741,
+          "p95": 272838,
+          "p99": 404457,
+          "max": 404457
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 2,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 81,
+          "window_us_when_attempted": {
+            "count": 39,
+            "p50": 9570,
+            "p95": 87856,
+            "p99": 171989,
+            "max": 171989
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "no-quadratic": {
+        "correct": 82,
+        "incorrect": 0,
+        "windows": 45,
+        "first_frame_us": {
+          "count": 43,
+          "p50": 24247,
+          "p95": 64828,
+          "p99": 65670,
+          "max": 65670
+        },
+        "completion_us": {
+          "count": 45,
+          "p50": 50918,
+          "p95": 267223,
+          "p99": 410898,
+          "max": 410898
+        },
+        "process_cpu_us": {
+          "count": 45,
+          "p50": 50915,
+          "p95": 267078,
+          "p99": 410825,
+          "max": 410825
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 2,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 81,
+          "window_us_when_attempted": {
+            "count": 39,
+            "p50": 9690,
+            "p95": 86490,
+            "p99": 177360,
+            "max": 177360
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "no-deep-sync": {
+        "correct": 82,
+        "incorrect": 0,
+        "windows": 45,
+        "first_frame_us": {
+          "count": 43,
+          "p50": 24455,
+          "p95": 64382,
+          "p99": 66184,
+          "max": 66184
+        },
+        "completion_us": {
+          "count": 45,
+          "p50": 46321,
+          "p95": 261696,
+          "p99": 398994,
+          "max": 398994
+        },
+        "process_cpu_us": {
+          "count": 45,
+          "p50": 46322,
+          "p95": 261665,
+          "p99": 398910,
+          "max": 398910
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 2,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 81,
+          "window_us_when_attempted": {
+            "count": 39,
+            "p50": 9407,
+            "p95": 88952,
+            "p99": 170682,
+            "max": 170682
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "no-tracking": {
+        "correct": 82,
+        "incorrect": 0,
+        "windows": 45,
+        "first_frame_us": {
+          "count": 43,
+          "p50": 24268,
+          "p95": 64743,
+          "p99": 65826,
+          "max": 65826
+        },
+        "completion_us": {
+          "count": 45,
+          "p50": 47486,
+          "p95": 259813,
+          "p99": 404374,
+          "max": 404374
+        },
+        "process_cpu_us": {
+          "count": 45,
+          "p50": 47486,
+          "p95": 259762,
+          "p99": 404330,
+          "max": 404330
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 2,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 81,
+          "window_us_when_attempted": {
+            "count": 39,
+            "p50": 9536,
+            "p95": 86905,
+            "p99": 177285,
+            "max": 177285
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "no-adaptive-sic": {
+        "correct": 82,
+        "incorrect": 0,
+        "windows": 45,
+        "first_frame_us": {
+          "count": 43,
+          "p50": 17901,
+          "p95": 44469,
+          "p99": 45673,
+          "max": 45673
+        },
+        "completion_us": {
+          "count": 45,
+          "p50": 49659,
+          "p95": 187255,
+          "p99": 351393,
+          "max": 351393
+        },
+        "process_cpu_us": {
+          "count": 45,
+          "p50": 49592,
+          "p95": 187187,
+          "p99": 351316,
+          "max": 351316
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 2,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 85,
+          "window_us_when_attempted": {
+            "count": 39,
+            "p50": 9762,
+            "p95": 107564,
+            "p99": 193160,
+            "max": 193160
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "no-tracked-sic": {
+        "correct": 82,
+        "incorrect": 0,
+        "windows": 45,
+        "first_frame_us": {
+          "count": 43,
+          "p50": 24486,
+          "p95": 64571,
+          "p99": 65438,
+          "max": 65438
+        },
+        "completion_us": {
+          "count": 45,
+          "p50": 50770,
+          "p95": 269693,
+          "p99": 408618,
+          "max": 408618
+        },
+        "process_cpu_us": {
+          "count": 45,
+          "p50": 50771,
+          "p95": 269629,
+          "p99": 408515,
+          "max": 408515
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 2,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 81,
+          "window_us_when_attempted": {
+            "count": 39,
+            "p50": 9716,
+            "p95": 87069,
+            "p99": 174914,
+            "max": 174914
+          }
+        },
+        "ordinary_bp_passes": null
+      },
+      "no-alternate": {
+        "correct": 82,
+        "incorrect": 0,
+        "windows": 45,
+        "first_frame_us": {
+          "count": 43,
+          "p50": 24295,
+          "p95": 64573,
+          "p99": 65704,
+          "max": 65704
+        },
+        "completion_us": {
+          "count": 45,
+          "p50": 46023,
+          "p95": 212644,
+          "p99": 407693,
+          "max": 407693
+        },
+        "process_cpu_us": {
+          "count": 45,
+          "p50": 46017,
+          "p95": 212608,
+          "p99": 407685,
+          "max": 407685
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 2,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 81,
+          "window_us_when_attempted": {
+            "count": 39,
+            "p50": 9816,
+            "p95": 86445,
+            "p99": 174551,
+            "max": 174551
+          }
+        },
+        "ordinary_bp_passes": null
+      }
+    },
+    "paired_ablations": {
+      "no-iterative": {
+        "net_correct_with_strategy": 0,
+        "net_wall_us_with_strategy": {
+          "count": 45,
+          "p50": 133,
+          "p95": 4892,
+          "p99": 10216,
+          "max": 10216
+        }
+      },
+      "no-coherent-sequence": {
+        "net_correct_with_strategy": 1,
+        "net_wall_us_with_strategy": {
+          "count": 45,
+          "p50": 300,
+          "p95": 4796,
+          "p99": 10578,
+          "max": 10578
+        }
+      },
+      "no-whitening": {
+        "net_correct_with_strategy": 0,
+        "net_wall_us_with_strategy": {
+          "count": 45,
+          "p50": 375,
+          "p95": 4733,
+          "p99": 10444,
+          "max": 10444
+        }
+      },
+      "no-coherent-likelihood": {
+        "net_correct_with_strategy": 0,
+        "net_wall_us_with_strategy": {
+          "count": 45,
+          "p50": 509,
+          "p95": 10091,
+          "p99": 35753,
+          "max": 35753
+        }
+      },
+      "no-ldpc-rescue": {
+        "net_correct_with_strategy": 0,
+        "net_wall_us_with_strategy": {
+          "count": 45,
+          "p50": 468,
+          "p95": 10116,
+          "p99": 10815,
+          "max": 10815
+        }
+      },
+      "no-aided": {
+        "net_correct_with_strategy": 0,
+        "net_wall_us_with_strategy": {
+          "count": 45,
+          "p50": 268,
+          "p95": 4637,
+          "p99": 10678,
+          "max": 10678
+        }
+      },
+      "no-quadratic": {
+        "net_correct_with_strategy": 0,
+        "net_wall_us_with_strategy": {
+          "count": 45,
+          "p50": 176,
+          "p95": 5055,
+          "p99": 11082,
+          "max": 11082
+        }
+      },
+      "no-deep-sync": {
+        "net_correct_with_strategy": 0,
+        "net_wall_us_with_strategy": {
+          "count": 45,
+          "p50": 4606,
+          "p95": 9888,
+          "p99": 15874,
+          "max": 15874
+        }
+      },
+      "no-tracking": {
+        "net_correct_with_strategy": 0,
+        "net_wall_us_with_strategy": {
+          "count": 45,
+          "p50": 4311,
+          "p95": 9495,
+          "p99": 13676,
+          "max": 13676
+        }
+      },
+      "no-adaptive-sic": {
+        "net_correct_with_strategy": 0,
+        "net_wall_us_with_strategy": {
+          "count": 45,
+          "p50": 2425,
+          "p95": 54693,
+          "p99": 82053,
+          "max": 82053
+        }
+      },
+      "no-tracked-sic": {
+        "net_correct_with_strategy": 0,
+        "net_wall_us_with_strategy": {
+          "count": 45,
+          "p50": 135,
+          "p95": 4327,
+          "p99": 10929,
+          "max": 10929
+        }
+      },
+      "no-alternate": {
+        "net_correct_with_strategy": 0,
+        "net_wall_us_with_strategy": {
+          "count": 45,
+          "p50": 2528,
+          "p95": 29644,
+          "p99": 56664,
+          "max": 56664
+        }
+      }
+    }
+  },
+  "noise": {
+    "peak_rss_bytes": 76267520,
+    "wall_seconds": 13.78,
+    "process_cpu_seconds": 13.76,
+    "policies": {
+      "legacy": {
+        "correct": 0,
+        "incorrect": 0,
+        "windows": 500,
+        "first_frame_us": null,
+        "completion_us": {
+          "count": 500,
+          "p50": 16021.5,
+          "p95": 29616,
+          "p99": 34832,
+          "max": 38986
+        },
+        "process_cpu_us": {
+          "count": 500,
+          "p50": 16017.0,
+          "p95": 29597,
+          "p99": 34832,
+          "max": 38986
+        },
+        "unresolved": 0,
+        "reports_by_path": {
+          "secondary": 0,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": null,
+        "timing_refinement": {
+          "attempts": 0,
+          "window_us_when_attempted": null
+        },
+        "ordinary_bp_passes": null
+      },
+      "primary": {
+        "correct": 0,
+        "incorrect": 0,
+        "windows": 500,
+        "first_frame_us": null,
+        "completion_us": {
+          "count": 500,
+          "p50": 7578.5,
+          "p95": 18075,
+          "p99": 20408,
+          "max": 22608
+        },
+        "process_cpu_us": {
+          "count": 500,
+          "p50": 7575.5,
+          "p95": 17927,
+          "p99": 20089,
+          "max": 22403
+        },
+        "unresolved": 50,
+        "reports_by_path": {
+          "secondary": 0,
+          "tracking": 0,
+          "iterative": 0,
+          "alternate": 0
+        },
+        "primary_stage_us": {
+          "acquire": {
+            "count": 500,
+            "p50": 7123.5,
+            "p95": 15026,
+            "p99": 15560,
+            "max": 20810
+          },
+          "fine": {
+            "count": 500,
+            "p50": 252.0,
+            "p95": 788,
+            "p99": 1018,
+            "max": 1215
+          },
+          "demap": {
+            "count": 500,
+            "p50": 228.5,
+            "p95": 541,
+            "p99": 683,
+            "max": 822
+          },
+          "bp": {
+            "count": 500,
+            "p50": 91.0,
+            "p95": 1983,
+            "p99": 3348,
+            "max": 5451
+          },
+          "sic": {
+            "count": 500,
+            "p50": 0.0,
+            "p95": 0,
+            "p99": 0,
+            "max": 0
+          },
+          "handoff": {
+            "count": 500,
+            "p50": 6.0,
+            "p95": 38,
+            "p99": 49,
+            "max": 61
+          }
+        },
+        "timing_refinement": {
+          "attempts": 0,
+          "window_us_when_attempted": null
+        },
+        "ordinary_bp_passes": [
+          {
+            "pass": 1,
+            "attempts": 539,
+            "accepted_codewords": 0,
+            "total_us": 39162
+          },
+          {
+            "pass": 2,
+            "attempts": 539,
+            "accepted_codewords": 0,
+            "total_us": 28247
+          },
+          {
+            "pass": 3,
+            "attempts": 539,
+            "accepted_codewords": 0,
+            "total_us": 38527
+          },
+          {
+            "pass": 4,
+            "attempts": 539,
+            "accepted_codewords": 0,
+            "total_us": 52914
+          },
+          {
+            "pass": 5,
+            "attempts": 79,
+            "accepted_codewords": 0,
+            "total_us": 62283
+          }
+        ]
+      }
+    }
+  },
+  "capture": {
+    "capture-primary": {
+      "finished": 69,
+      "correct": 69,
+      "incorrect": 0,
+      "cpu_us": 2504266,
+      "max_submit_us": 57,
+      "max_late_us": 5159,
+      "late_blocks": 0,
+      "max_dispatch_us": 3,
+      "errors": 0,
+      "correct_by_mode": {
+        "A": 5,
+        "B": 7,
+        "C": 36,
+        "E": 2,
+        "I": 19
+      },
+      "peak_rss_bytes": 90292224,
+      "wall_seconds": 75.0,
+      "process_cpu_seconds": 2.55,
+      "scheduling": {
+        "queue_us": {
+          "count": 69,
+          "p50": 13,
+          "p95": 25,
+          "p99": 49,
+          "max": 49
+        },
+        "snapshot_copy_us": {
+          "count": 69,
+          "p50": 21,
+          "p95": 137,
+          "p99": 287,
+          "max": 287
+        },
+        "first_frame_us": {
+          "count": 69,
+          "p50": 8803,
+          "p95": 25990,
+          "p99": 43755,
+          "max": 43755
+        },
+        "completion_us": {
+          "count": 69,
+          "p50": 28408,
+          "p95": 64034,
+          "p99": 171260,
+          "max": 171260
+        },
+        "coalesced": 0,
+        "superseded_windows": 0,
+        "overlap_total": 0,
+        "queue_depth": 1,
+        "overwritten_total": 0,
+        "discontinuities_total": 0,
+        "invalidated_pending_total": 0,
+        "epoch_canceled_total": 0,
+        "session_canceled_total": 0
+      }
+    },
+    "capture-legacy": {
+      "finished": 69,
+      "correct": 69,
+      "incorrect": 0,
+      "cpu_us": 3382873,
+      "max_submit_us": 45,
+      "max_late_us": 5408,
+      "late_blocks": 0,
+      "max_dispatch_us": 0,
+      "errors": 0,
+      "correct_by_mode": {
+        "A": 5,
+        "B": 7,
+        "C": 36,
+        "E": 2,
+        "I": 19
+      },
+      "peak_rss_bytes": 96272384,
+      "wall_seconds": 75.01,
+      "process_cpu_seconds": 3.4299999999999997,
+      "scheduling": null
+    },
+    "capture-pressure": {
+      "finished": 61,
+      "correct": 68,
+      "incorrect": 0,
+      "cpu_us": 1852963,
+      "max_submit_us": 30,
+      "max_late_us": 780,
+      "late_blocks": 0,
+      "max_dispatch_us": 4,
+      "errors": 0,
+      "correct_by_mode": {
+        "A": 5,
+        "B": 7,
+        "C": 35,
+        "E": 2,
+        "I": 19
+      },
+      "peak_rss_bytes": 91701248,
+      "wall_seconds": 4.74,
+      "process_cpu_seconds": 1.91,
+      "scheduling": {
+        "queue_us": {
+          "count": 61,
+          "p50": 21,
+          "p95": 13113,
+          "p99": 48357,
+          "max": 48357
+        },
+        "snapshot_copy_us": {
+          "count": 61,
+          "p50": 11,
+          "p95": 24,
+          "p99": 44,
+          "max": 44
+        },
+        "first_frame_us": {
+          "count": 61,
+          "p50": 5701,
+          "p95": 36689,
+          "p99": 52819,
+          "max": 52819
+        },
+        "completion_us": {
+          "count": 61,
+          "p50": 20136,
+          "p95": 96262,
+          "p99": 159976,
+          "max": 159976
+        },
+        "coalesced": 7,
+        "superseded_windows": 1,
+        "overlap_total": 19,
+        "queue_depth": 1,
+        "overwritten_total": 0,
+        "discontinuities_total": 0,
+        "invalidated_pending_total": 0,
+        "epoch_canceled_total": 0,
+        "session_canceled_total": 0
+      }
+    }
+  }
+}

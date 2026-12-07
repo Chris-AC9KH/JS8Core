@@ -188,6 +188,18 @@ a sibling host project's `vendor/` directory.
 Run `js8core-android-compat-test` alongside the native regressions to check
 external PTT, offline status callbacks, and accelerated audio submission.
 
+## Tier 1 primary decoding
+
+The engine defaults to `DecodeExecutionMode::Tiered`: the bounded primary
+pipeline followed by [Tier 2 enhanced recovery](docs/enhanced-decode.md) and
+[Tier 3 deep recovery](docs/deep-decode.md). A single background worker reports
+additional validated frames after primary completion and identifies the
+strategy that recovered each frame. Applications can select `PrimaryOnly` for
+the primary pipeline alone, `Legacy` for the complete established decoder, or
+call `decode_primary()` directly with an immutable capture snapshot. See
+[Tier 1 primary decoding](docs/primary-decode.md) for the handoff API, work
+limits, and benchmark results.
+
 ## Soft symbol likelihoods
 
 Coherent data likelihoods are enabled by default. The decoder uses the known
@@ -302,7 +314,9 @@ Optional receive work (last-try OSD, near-miss retries, coherent likelihoods,
 adaptive cancellation, symbol tracking, tracked cancellation, and deep sync)
 yields to queued captures and a monotonic deadline set by
 `EngineConfig::optional_decode_budget_ms` (250 ms by default). Zero disables
-optional work without disabling mandatory decoding. Last-try OSD can report
+optional work without disabling mandatory decoding. In the default `Tiered`
+mode, the background worker additionally uses `enhanced_decode_budget_ms` and
+`deep_decode_budget_ms` (250 ms each by default). Last-try OSD can report
 frames but does not use them for interference cancellation. Stale capture epochs
 and overwritten windows are canceled rather than delivered into a newer RX context.
 

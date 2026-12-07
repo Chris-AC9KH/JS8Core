@@ -139,6 +139,7 @@ bool retired_adapter_callbacks() {
   Observer o;
   RetainingInput input;
   EngineConfig config;
+  config.decode_execution = DecodeExecutionMode::Legacy;
   config.sample_rate_hz = 12000; config.submodes = 1 << 4; config.optional_decode_budget_ms = 10000;
   EngineDependencies deps; deps.audio_in = &input;
   auto engine = make_engine(config, o.callbacks(), deps);
@@ -172,6 +173,7 @@ bool retired_adapter_callbacks() {
 bool positive_and_restart() {
   Observer o;
   EngineConfig config;
+  config.decode_execution = DecodeExecutionMode::Legacy;
   config.sample_rate_hz = 12000;
   config.submodes = 1 << 4;
   config.optional_decode_budget_ms = 10000; // Instrumented builds are deliberately slower.
@@ -206,6 +208,7 @@ bool positive_and_restart() {
 bool invalidation(bool restart) {
   Observer o; o.block = true;
   EngineConfig config;
+  config.decode_execution = DecodeExecutionMode::Legacy;
   config.sample_rate_hz = 12000; config.submodes = 1 << 4; config.optional_decode_budget_ms = 10000;
   auto engine = make_engine(config, o.callbacks(), {});
   auto start = origin();
@@ -226,6 +229,7 @@ bool invalidation(bool restart) {
 bool deadline_and_pressure(bool pressure, bool overrun = false) {
   Observer o; o.block = pressure;
   EngineConfig config;
+  config.decode_execution = DecodeExecutionMode::Legacy;
   config.sample_rate_hz = 12000;
   config.submodes = pressure ? 15 : 1 << 4;
   config.optional_decode_budget_ms = pressure ? 10000 : 0;
@@ -264,6 +268,7 @@ bool deadline_and_pressure(bool pressure, bool overrun = false) {
 bool elapsed_deadline() {
   Observer o; o.block = true;
   EngineConfig config;
+  config.decode_execution = DecodeExecutionMode::Legacy;
   config.sample_rate_hz = 12000; config.submodes = 1 << 4; config.optional_decode_budget_ms = 5;
   auto engine = make_engine(config, o.callbacks(), {});
   auto data = waveform(false);
@@ -284,6 +289,7 @@ bool elapsed_deadline() {
 bool queued_event_invalidation() {
   Observer o; o.block_spectrum = true;
   EngineConfig config;
+  config.decode_execution = DecodeExecutionMode::Legacy;
   config.sample_rate_hz = 12000; config.submodes = 1 << 4; config.optional_decode_budget_ms = 10000;
   auto engine = make_engine(config, o.callbacks(), {});
   auto const start = origin();

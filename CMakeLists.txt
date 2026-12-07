@@ -272,6 +272,10 @@ add_executable(js8core-decode-control-test EXCLUDE_FROM_ALL tools/decode_control
 target_include_directories(js8core-decode-control-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(js8core-decode-control-test PRIVATE js8core)
 
+add_executable(js8core-primary-decode-test EXCLUDE_FROM_ALL tools/primary_decode_test.cpp)
+target_include_directories(js8core-primary-decode-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(js8core-primary-decode-test PRIVATE js8core)
+
 add_executable(js8core-tracking-baseline EXCLUDE_FROM_ALL
   tools/tracking_baseline.cpp
 )
@@ -322,6 +326,7 @@ if(BUILD_TESTING)
     --library-defaults --sweep 8 --mode I --case tracking-overlap --require-followup)
   add_test(NAME js8core-engine-tracking COMMAND js8core-engine-tracking-test)
   add_test(NAME js8core-decode-control COMMAND js8core-decode-control-test)
+  add_test(NAME js8core-primary-decode COMMAND js8core-primary-decode-test)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
     add_test(NAME js8core-wav-tracking-tool

@@ -45,7 +45,6 @@
 
 namespace js8core {
 
-using dec_data = DecodeState;
 using EventEmitter = std::function<void(events::Variant const&)>;
 using namespace decoder::data;
 
@@ -53,6 +52,50 @@ namespace {
 
 using namespace decoder::data;
 using decoder::Frame;
+
+using DecodeClock = std::chrono::steady_clock;
+using Microseconds = std::chrono::microseconds;
+
+struct StageTimer {
+  explicit StageTimer(Microseconds* destination)
+      : total(destination), start(total ? DecodeClock::now() : DecodeClock::time_point{}) {}
+  ~StageTimer() { stop(); }
+  void stop() {
+    if (!total) return;
+    *total += std::chrono::duration_cast<Microseconds>(DecodeClock::now() - start);
+    total = nullptr;
+  }
+  Microseconds* total;
+  DecodeClock::time_point start;
+};
+
+struct dec_data {
+  std::span<std::int16_t const> samples;
+  DecodeParams const& params;
+  std::array<std::vector<float>*, 5> residual_out{};
+  std::array<std::vector<SicTimingRecord>*, 5> sic_timing_out{};
+  std::array<std::vector<float>*, 5> alternate_residual_out{};
+  PrimaryDecodeResult* primary = nullptr;
+  bool detailed_diagnostics = false;
+};
+
+// The shared ordinary decoder reads configuration through this policy. The
+// pilot, retry, and residual branches keep the Legacy feature switches.
+DecodeParams primary_policy(DecodeParams params) {
+  params.symbol_tracking = SymbolTracking::Disabled;
+  params.tracked_sic = false;
+  params.deep_sync = false;
+  params.coherent_likelihood = false;
+  params.adaptive_sic = false;
+  params.ldpc_rescue = false;
+  params.aided_redemodulation = false;
+  params.adaptive_whitening = false;
+  params.quadratic_phase = false;
+  params.iterative_demapping = false;
+  params.coherent_sequence_symbols = 0;
+  params.alternate_sic_residual = false;
+  return params;
+}
 
 using shape_t = std::vector<std::size_t>;
 using stride_t = std::vector<std::ptrdiff_t>;
@@ -70,6 +113,16 @@ struct RetryBudget {
   int sequence;
   int sequence_symbols;
 };
+
+RetryBudget retry_budget_for(DecodeParams const& params) {
+  return {params.ldpc_rescue ? 4 : 0,
+          params.aided_redemodulation ? 2 : 0,
+          params.adaptive_whitening ? 4 : 0,
+          params.quadratic_phase ? 3 : 0,
+          (params.coherent_sequence_symbols == 2 ||
+           params.coherent_sequence_symbols == 3) ? 4 : 0,
+          params.coherent_sequence_symbols};
+}
 
 // Last try (pass 6): ordered statistics decoding of the full-evidence reading
 // when belief propagation fails. Its search order comes from a short, damped
@@ -205,12 +258,61 @@ struct CancellationRecord {
   CancellationMethod method;
 };
 
+struct PrimaryAttempt {
+  PrimarySubmodeResult& output;
+  PrimaryStageStats* timing;
+  std::function<void(Frame const&)> const& report;
+  int pass;
+  std::size_t generation;
+  std::size_t& next_candidate;
+};
+
+struct EnhancedAttempt {
+  RecoveryCandidate const& candidate;
+  events::RecoveryStrategy strategy = events::RecoveryStrategy::None;
+};
+
+bool stronger_candidate(RecoveryCandidate const& a, RecoveryCandidate const& b) {
+  return std::tuple{a.failed_parity_checks, -a.costas_matches, -a.sync} <
+         std::tuple{b.failed_parity_checks, -b.costas_matches, -b.sync};
+}
+
+bool same_candidate(RecoveryCandidate const& candidate, float hz, float xdt,
+                    float timing_tolerance) {
+  return std::abs(candidate.frequency - hz) <= 0.5f &&
+         std::abs(candidate.xdt - xdt) <= timing_tolerance;
+}
+
+void retain_candidate(PrimaryAttempt const& attempt, RecoveryCandidate candidate,
+                      float timing_tolerance) {
+  StageTimer timer{attempt.timing ? &attempt.timing->handoff : nullptr};
+  auto& records = attempt.output.unresolved;
+  auto same = std::find_if(records.begin(), records.end(), [&](auto const& prior) {
+    return same_candidate(prior, candidate.frequency, candidate.xdt, timing_tolerance);
+  });
+  candidate.id = same == records.end() ? attempt.next_candidate++ : same->id;
+  // Keep the actual observations from the best generation; later generations
+  // can be re-extracted from the recorded cancellation history.
+  if (same != records.end()) {
+    if (stronger_candidate(candidate, *same)) *same = std::move(candidate);
+    return;
+  }
+  if (records.size() < PrimarySubmodeResult::candidate_limit) {
+    records.push_back(std::move(candidate));
+  } else {
+    auto worst = std::max_element(records.begin(), records.end(), stronger_candidate);
+    if (stronger_candidate(candidate, *worst)) *worst = std::move(candidate);
+  }
+}
+
 struct AlternateSicWindow {
   int position = 0;
   int count = 0;
   int replay_limit = 0;
   int primary_filter_length = 0;
   bool incomplete = false;
+  bool chronological = false;
+  bool adaptive_replay = false;
   std::vector<CancellationRecord> records;
   events::AlternateSicStats stats;
 
@@ -230,6 +332,15 @@ struct AlternateSicWindow {
   }
 };
 
+template <typename Mode>
+bool valid_primary_cancellation(PrimaryCancellation const& record, int count) {
+  return record.filter_samples >= 2 && record.filter_samples <= Mode::nmax &&
+      record.start_sample >= -Mode::nmax && record.start_sample < count &&
+      std::isfinite(record.frequency) && record.frequency >= 0 && record.frequency < 6000 &&
+      record.type >= 0 && record.type <= 7 && record.frame.size() == kFrameCharacters &&
+      std::ranges::all_of(record.frame, [](char c) { return decoder::word_for(c) != 0xff; });
+}
+
 // Per-submode decoder. All buffers are sized from the ModeProfile so that one
 // template instantiation handles each JS8 speed level.
 template <typename Mode>
@@ -243,13 +354,21 @@ class ChannelDecoder {
                            IterativeWindow* iterative, AcquisitionWindow* acquisition,
                            AlternateSicWindow* alternate);
   std::size_t deep_sync(dec_data const& data, DeepSyncWindow& window, EventEmitter emit,
-                         DecodeControl const& control);
+                         DecodeControl const& control, std::size_t* attempts_out = nullptr);
   std::size_t iterative_recovery(dec_data const& data, IterativeWindow& window,
       std::span<events::Decoded const> established, EventEmitter emit, DecodeControl const& control);
   std::size_t recover_acquisition(dec_data const& data, AcquisitionWindow& window,
        std::span<events::Decoded const> established, EventEmitter emit, DecodeControl const& control);
   std::size_t recover_alternate(dec_data const&, AlternateSicWindow&,
       std::span<events::Decoded const>, EventEmitter, DecodeControl const&);
+  bool recover_enhanced(dec_data const&, int position, int count, PrimarySubmodeResult const&,
+                        std::span<events::Decoded const> established,
+                        std::function<void(events::Decoded)> const&, EnhancedSubmodeStats&,
+                        DecodeControl const&);
+  bool recover_deep(dec_data const&, int position, int count, PrimarySubmodeResult const&,
+                    std::span<events::Decoded const> established,
+                    std::function<void(events::Decoded)> const&, DeepSubmodeStats&,
+                    DecodeControl const&);
   // Ordinary SIC subtraction counters for the most recent decode.
   events::SicFilterStats const& sic_stats() const { return sic_stats_; }
   // Full-rate timing refinement counters for the most recent decode.
@@ -258,6 +377,10 @@ class ChannelDecoder {
   }
 
  private:
+  void recover_tracking(dec_data const&, int count, Frame::Map&, EventEmitter const&,
+                        std::size_t& tracked_cancellations, DecodeControl const&,
+                        AcquisitionWindow*, AlternateSicWindow*,
+                        std::size_t* attempts = nullptr);
   using Spectrum = std::array<std::complex<float>, Mode::fft_span / 2 + 1>;
   using Baseband = std::array<std::complex<float>, Mode::ds_fft_span / 2 + 1>;
 
@@ -272,7 +395,7 @@ class ChannelDecoder {
   // --- Signal conditioning --------------------------------------------------
 
   void invalidate_transforms();
-  void load_window(dec_data const&, int position, int count);
+  void load_window(dec_data const&, int position, int count, bool chronological = false);
   void prepare_baseband();
   bool prepare_coarse_spectra(DecodeControl const* control, bool optional);
   void extract_channel(float frequency);
@@ -302,7 +425,8 @@ class ChannelDecoder {
        float ldpc_damping = 0.0f, AcquisitionWindow* acquisition = nullptr,
         bool extra_candidate = false, DecodeParams const* params = nullptr,
         AlternateSicWindow* alternate = nullptr,
-        events::AlternateSicStats* alternate_stats = nullptr);
+        events::AlternateSicStats* alternate_stats = nullptr,
+        PrimaryAttempt const* primary = nullptr, EnhancedAttempt* enhanced = nullptr);
 
   // --- Signal reconstruction -----------------------------------------------
 
@@ -333,6 +457,7 @@ class ChannelDecoder {
   // Longest contiguous received prefix in samples_. Samples past this point
   // wrap to the ring start and must not be treated as adjacent audio.
   int contiguous_samples_ = 0;
+  int missing_prefix_ = 0;
   alignas(64) std::array<std::complex<float>, Mode::ds_fft_span / 2 + 1> baseband_spectrum_{};
   alignas(64) std::array<std::complex<float>, Mode::fft_span / 2 + 1> spectrum_{};
   alignas(64) std::array<std::complex<float>, kComplexCapacity> channel_{};
@@ -922,15 +1047,18 @@ auto ChannelDecoder<Mode>::attempt_decode(
     int* adaptive_budget, RetryBudget* retry_budget, IterativeCapture* iterative,
     float ldpc_damping, AcquisitionWindow* acquisition, bool extra_candidate,
     DecodeParams const* params, AlternateSicWindow* alternate,
-    events::AlternateSicStats* alternate_stats)
+    events::AlternateSicStats* alternate_stats, PrimaryAttempt const* primary,
+    EnhancedAttempt* enhanced)
     -> std::optional<AttemptResult> {
   if (trajectory) trajectory->reset();
   auto allowed = [&] {
-    return !control || ((deep || extra_candidate) ? control->allow_optional() :
+    return !control || ((deep || extra_candidate || enhanced) ? control->allow_optional() :
         (!control->is_canceled() &&
          (tracking == SymbolTracking::Disabled || control->allow_optional())));
   };
   if (!allowed()) return std::nullopt;
+  auto* const timing = primary ? primary->timing : nullptr;
+  StageTimer fine_sync{timing ? &timing->fine_sync : nullptr};
   constexpr float frequency_resolution = 12000.0f / Mode::fft_span;
   constexpr float down_rate = 12000.0f / Mode::downsample_factor;
   constexpr float down_period = 1.0f / down_rate;
@@ -939,11 +1067,12 @@ auto ChannelDecoder<Mode>::attempt_decode(
   int const received_limit = std::min(Mode::ds_fft_out, received_samples / Mode::downsample_factor);
 
   int const bin = static_cast<int>(std::round(frequency / frequency_resolution));
-  float const linear_base =
+  float const linear_base = enhanced ? enhanced->candidate.linear_baseline :
       std::pow(10.0f, 0.1f * (average_spectrum_[static_cast<std::size_t>(bin)] -
                               Mode::baseline_offset));
 
   float const acquisition_frequency = frequency;
+  float const acquisition_offset = offset;
   extract_channel(frequency);
 
   int best_time = 0;
@@ -959,7 +1088,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
     float best_score = 0.0f;
     for (int candidate = origin - Mode::quarter_symbol;
          candidate <= origin + Mode::quarter_symbol; ++candidate) {
-      if (extra_candidate && !allowed()) return std::nullopt;
+      if ((extra_candidate || primary || enhanced) && !allowed()) return std::nullopt;
       float const score = alignment_score(candidate, 0.0f, received_limit);
       if (score > best_score) {
         best_score = score;
@@ -970,7 +1099,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
     origin = static_cast<int>(std::round(best_time * down_period * down_rate));
     best_score = 0.0f;
     for (int step = -kFreqSearchSteps; step <= kFreqSearchSteps; ++step) {
-      if (extra_candidate && !allowed()) return std::nullopt;
+      if ((extra_candidate || primary || enhanced) && !allowed()) return std::nullopt;
       float const delta = step * 0.5f;
       float const score = alignment_score(origin, delta, received_limit);
       if (score > best_score) {
@@ -984,7 +1113,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
     best_time = origin;
     for (int candidate = origin - Mode::quarter_symbol / 2;
          candidate <= origin + Mode::quarter_symbol / 2; ++candidate) {
-      if (extra_candidate && !allowed()) return std::nullopt;
+      if ((extra_candidate || primary || enhanced) && !allowed()) return std::nullopt;
       float const score = alignment_score(candidate, best_delta, received_limit);
       if (score > best_retime) {
         best_retime = score;
@@ -1020,6 +1149,8 @@ auto ChannelDecoder<Mode>::attempt_decode(
   offset = refined_offset;
   frequency += best_delta;
   float const sync = alignment_score(best_time, 0.0f, received_limit);
+  fine_sync.stop();
+  StageTimer demodulation{timing ? &timing->demodulation : nullptr};
 
   std::array<std::array<float, kChannelSymbols>, kToneRows> tone_power{};
   auto transform_symbol = [&] {
@@ -1234,8 +1365,23 @@ auto ChannelDecoder<Mode>::attempt_decode(
 
     std::array<int, kChannelSymbols> tones{};
     legacy_encode(frame.type, kCostas, frame.text.data(), tones.data());
+    auto measure_snr = [&] {
+      float signal_power = 0.0f;
+      for (std::size_t i = 0; i < tones.size(); ++i) {
+        float const value = tone_power[static_cast<std::size_t>(tones[i])][i];
+        signal_power += value * value;
+      }
+      snr = std::max(10.0f * std::log10(std::max(signal_power / linear_base - 1.0f,
+                                                  1.259e-10f)) - 32.0f,
+                      -60.0f);
+    };
+    if (primary && allowed()) {
+      measure_snr();
+      primary->report(frame);
+    }
     bool subtracted = false;
-    if (cancel_signal && subtract && !deep) {
+    if (cancel_signal && subtract && !deep && (!primary || allowed())) {
+      StageTimer sic{timing ? &timing->sic : nullptr};
       auto reference = make_reference(tones, frequency);
       int start = best_time * Mode::downsample_factor;
       if (params && params->sample_accurate_sic) {
@@ -1259,10 +1405,11 @@ auto ChannelDecoder<Mode>::attempt_decode(
         // Samples past contiguous_samples_ wrap to the ring start and are not
         // adjacent audio, so the refinement only sees the contiguous prefix.
         int const contiguous = std::clamp(contiguous_samples_, 0, received_samples);
-        auto const refined = decoder::refine_full_rate_timing(
-            std::span<float const>(samples_.data(),
-                                   static_cast<std::size_t>(contiguous)),
-            reference, start, Mode::nsps, kSyncSymbols, config, control);
+        auto refined = decoder::refine_full_rate_timing(
+            std::span<float const>(samples_).first(contiguous).subspan(missing_prefix_),
+            reference, start - missing_prefix_, Mode::nsps, kSyncSymbols, config, control);
+        refined.original_start += missing_prefix_;
+        refined.refined_start += missing_prefix_;
 
         ++sic_timing_stats_.attempts;
         sic_timing_stats_.elapsed_us += refined.elapsed_us;
@@ -1307,23 +1454,31 @@ auto ChannelDecoder<Mode>::attempt_decode(
       }
       decoder::TrackedTrajectory const seed{12000.0, Mode::nsps,
           static_cast<double>(start), frequency};
-      auto const method = subtract_reference(reference, start, tones, seed, received_samples,
-                                              adaptive_budget, control);
+      auto const method = primary && !allowed() ? CancellationMethod::None :
+          subtract_reference(reference, start, tones, seed, received_samples,
+                             adaptive_budget, control);
       subtracted = method != CancellationMethod::None;
-      if (alternate && subtracted)
-        alternate->record({{frequency, offset, frame}, seed, subtract_filter_samples_, method});
+      if (subtracted && (alternate || primary)) {
+        CancellationRecord record{{frequency, offset, frame}, seed, subtract_filter_samples_, method};
+        if (primary) {
+          primary->output.cancellations.push_back({primary->pass,
+              static_cast<int>(record.trajectory.epoch_sample), record.filter_length,
+              record.identity.frequency, record.identity.offset - Mode::start_seconds,
+              record.identity.frame.type, std::move(record.identity.frame.text)});
+        } else {
+          alternate->record(std::move(record));
+        }
+      }
     }
 
-    float signal_power = 0.0f;
-    for (std::size_t i = 0; i < tones.size(); ++i) {
-      float const value = tone_power[static_cast<std::size_t>(tones[i])][i];
-      signal_power += value * value;
-    }
-    snr = std::max(10.0f * std::log10(std::max(signal_power / linear_base - 1.0f,
-                                                1.259e-10f)) - 32.0f,
-                    -60.0f);
+    if (!primary) measure_snr();
     if (trajectory) *trajectory = fitted_trajectory;
     return AttemptResult{std::move(frame), subtracted};
+  };
+  auto recovered = [&](Frame frame, float result_sync, bool cancel_signal,
+                       events::RecoveryStrategy strategy) {
+    if (enhanced) enhanced->strategy = strategy;
+    return finalize(std::move(frame), result_sync, cancel_signal);
   };
 
   constexpr int max_rescue_checks = 14;
@@ -1331,9 +1486,17 @@ auto ChannelDecoder<Mode>::attempt_decode(
   decoder::BpNearMiss near_miss;
   std::array<float, kCodeLength> near_miss_llrs{};
   int source_pass = 0;
-  bool const gather_near_miss = retry_budget && sync_matches >= 9 &&
-      (retry_budget->rescue > 0 || retry_budget->redemodulation > 0);
+  unsigned attempted_passes = 0;
+  bool const gather_near_miss = sync_matches >= kOsdMinSyncMatches &&
+      (primary || (retry_budget && (retry_budget->rescue > 0 || retry_budget->redemodulation > 0)));
   if (gather_near_miss) near_miss.failed_checks = max_rescue_checks + 1;
+  if (enhanced && enhanced->candidate.llrs) {
+    auto const& prior = enhanced->candidate;
+    near_miss.failed_checks = prior.failed_parity_checks;
+    near_miss.bits = prior.near_miss_bits;
+    near_miss_llrs = *prior.llrs;
+    source_pass = prior.demodulation_pass;
+  }
   auto run_bp = [&](std::array<float, kCodeLength> const& llrs, int pass,
                     int iterations = 60, bool early_abort = true,
                     DecodeControl const* bp_control = nullptr,
@@ -1344,17 +1507,35 @@ auto ChannelDecoder<Mode>::attempt_decode(
     }
     int const before = near_miss.failed_checks;
     if (acquisition) ++acquisition->stats.bp_attempts;
+    if (primary) {
+      ++primary->output.stats.bp_attempts;
+      ++primary->output.stats.attempts_by_demodulation[pass - 1];
+      attempted_passes |= 1u << pass;
+    }
+    int iterations_run = 0;
+    Microseconds bp_elapsed{};
+    StageTimer bp{timing ? &bp_elapsed : nullptr};
     hard_errors = decoder::belief_propagation(llrs, payload, codeword, iterations, early_abort,
-         gather_near_miss ? &near_miss : nullptr, (extra_candidate || alternate_stats) ? control : bp_control,
-        nullptr, nullptr, bp_damping);
+         gather_near_miss ? &near_miss : nullptr,
+         (extra_candidate || alternate_stats || primary || enhanced) ? control : bp_control,
+         nullptr, timing ? &iterations_run : nullptr, bp_damping);
+    bp.stop();
+    if (timing) {
+      timing->ldpc += bp_elapsed;
+      timing->bp_by_demodulation[pass - 1] += bp_elapsed;
+      timing->bp_iterations += iterations_run;
+      timing->max_bp_iterations = std::max(timing->max_bp_iterations, iterations_run);
+    }
     if (near_miss.failed_checks < before) {
       source_pass = pass;
       near_miss_llrs = llrs;
     }
   };
 
-  for (int pass = 1; pass <= ((deep || extra_candidate) ? 4 : 6); ++pass) {
+  demodulation.stop();
+  for (int pass = 1; pass <= ((deep || extra_candidate) ? 4 : primary ? 5 : 6); ++pass) {
     if (!allowed()) return std::nullopt;
+    StageTimer metric{timing ? &timing->demodulation : nullptr};
     std::array<float, 3 * kDataSymbols> rescue_llr{};
     if (pass == 6) {
       // Last try: ordered statistics decoding on the full evidence, for the
@@ -1390,15 +1571,24 @@ auto ChannelDecoder<Mode>::attempt_decode(
       std::fill(amplitude_llr.begin() + 24, amplitude_llr.begin() + 48, 0.0f);
     }
 
-    if (pass == 2)
-      run_bp(pass_two_llrs(received_limit), pass, 60, true, nullptr, ldpc_damping);
-    else if (pass == 5)
-      run_bp(rescue_llr, pass, 150, false);
-    else if (pass <= 5)
-      run_bp(amplitude_llr, pass, 60, true, nullptr, ldpc_damping);
+    if (enhanced && pass < 6) {
+      // Tier 1 already tried the ordinary metrics on this exact residual
+      // generation. Only the enhanced alternatives below get another BP run.
+      hard_errors = -1;
+    } else if (pass == 2) {
+      auto const llrs = pass_two_llrs(received_limit);
+      metric.stop();
+      run_bp(llrs, pass, 60, true, nullptr, ldpc_damping);
+    } else {
+      metric.stop();
+      if (pass == 5)
+        run_bp(rescue_llr, pass, 150, false);
+      else if (pass <= 5)
+        run_bp(amplitude_llr, pass, 60, true, nullptr, ldpc_damping);
+    }
     snr = -99.0f;
 
-    bool accepted = accepts_codeword(pass, sync);
+    bool accepted = (!enhanced || pass == 6) && accepts_codeword(pass, sync);
 #if !defined(JS8CORE_DISABLE_SOFT_DEMAPPER)
     // Keep the established pass-2 result whenever it passes all decode gates.
     // Only a rejected result can spend the optional budget on another BP try.
@@ -1419,8 +1609,34 @@ auto ChannelDecoder<Mode>::attempt_decode(
     auto frame = make_frame();
     if (pass == 6 && !suitable_last_try(frame, frequency, offset)) continue;
     if (pass == 6 ? !optional_allowed() : !allowed()) return std::nullopt;
+    if (primary) ++primary->output.stats.decodes_by_demodulation[pass - 1];
     // OSD results are report-only.
-    return finalize(std::move(frame), sync, pass != 6);
+    return recovered(std::move(frame), sync, pass != 6, pass == 6 ?
+        events::RecoveryStrategy::OrderedStatistics : events::RecoveryStrategy::CoherentLikelihood);
+  }
+
+  if (primary) {
+    if (sync_matches >= kOsdMinSyncMatches && allowed()) {
+      RecoveryCandidate candidate;
+      candidate.residual_generation = primary->generation;
+      candidate.pass = primary->pass;
+      candidate.frequency = frequency;
+      candidate.xdt = offset - Mode::start_seconds;
+      candidate.sync = sync;
+      candidate.costas_matches = sync_matches;
+      candidate.failed_parity_checks = source_pass ? near_miss.failed_checks : 88;
+      candidate.attempted_passes = attempted_passes;
+      if (source_pass) {
+        candidate.llrs = near_miss_llrs;
+        candidate.near_miss_bits = near_miss.bits;
+      }
+      candidate.demodulation_pass = source_pass;
+      candidate.acquisition_frequency = acquisition_frequency;
+      candidate.acquisition_xdt = acquisition_offset;
+      candidate.linear_baseline = linear_base;
+      retain_candidate(*primary, std::move(candidate), Mode::step_seconds / 4);
+    }
+    return std::nullopt;
   }
 
   // Capture the original FFT magnitudes before aided redemodulation can
@@ -1448,7 +1664,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
         if (accepts_codeword(2, sync) && optional_allowed()) {
           auto frame = make_frame();
           if (suitable_last_try(frame, frequency, offset))
-            return finalize(std::move(frame), sync, false);
+            return recovered(std::move(frame), sync, false, events::RecoveryStrategy::AdaptiveWhitening);
         }
       }
     }
@@ -1478,7 +1694,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
     for (int symbol = 0; symbol < kChannelSymbols; ++symbol)
       for (int row = 0; row < kToneRows; ++row)
         tone_power[row][symbol] = std::abs((*observations)[symbol][row]) / 1000.0f;
-    return finalize(std::move(frame), sync, false);
+    return recovered(std::move(frame), sync, false, events::RecoveryStrategy::QuadraticPhase);
 #else
     return std::nullopt;
 #endif
@@ -1510,7 +1726,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
     for (int symbol = 0; symbol < kChannelSymbols; ++symbol)
       for (int row = 0; row < kToneRows; ++row)
         tone_power[row][symbol] = std::abs((*observations)[symbol][row]) / 1000.0f;
-    return finalize(std::move(frame), sync, false);
+    return recovered(std::move(frame), sync, false, events::RecoveryStrategy::CoherentSequence);
 #else
     return std::nullopt;
 #endif
@@ -1531,7 +1747,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
       if (!optional_allowed()) return std::nullopt;
       auto frame = make_frame();
       if (suitable_last_try(frame, frequency, offset))
-        return finalize(std::move(frame), sync, true);
+        return recovered(std::move(frame), sync, true, events::RecoveryStrategy::LdpcRescue);
     }
   }
 
@@ -1571,7 +1787,7 @@ auto ChannelDecoder<Mode>::attempt_decode(
   if (!suitable_last_try(frame, aided_hz, aided_dt)) return final_retry();
   frequency = aided_hz;
   offset = aided_dt;
-  return finalize(std::move(frame), aided.sync_power, false);
+  return recovered(std::move(frame), aided.sync_power, false, events::RecoveryStrategy::AidedRedemodulation);
 }
 
 // ---------------------------------------------------------------------------
@@ -1606,9 +1822,9 @@ CancellationMethod ChannelDecoder<Mode>::subtract_reference(
     bool require_adaptive) {
   ++sic_stats_.attempts;
   auto const received = std::span<float const>(samples_).first(received_samples);
-  std::size_t const reference_start =
-      start < 0 ? static_cast<std::size_t>(-start) : 0;
-  std::size_t const signal_start = start > 0 ? static_cast<std::size_t>(start) : 0;
+  int const first_signal_sample = std::max(missing_prefix_, start);
+  std::size_t const reference_start = static_cast<std::size_t>(first_signal_sample - start);
+  std::size_t const signal_start = static_cast<std::size_t>(first_signal_sample);
 
   if (reference_start >= reference.size() || signal_start >= received.size()) {
     ++sic_stats_.rejected;
@@ -1653,7 +1869,7 @@ CancellationMethod ChannelDecoder<Mode>::subtract_reference(
     return samples_[signal_start + i] -
         2.0f * std::real(subtract_work_[i] * reference[reference_start + i]);
   };
-  bool const complete = start >= 0 && signal_start + reference.size() <= received.size() &&
+  bool const complete = start >= missing_prefix_ && signal_start + reference.size() <= received.size() &&
       seed.epoch_sample >= 0.0 && seed.epoch_sample + reference.size() <= received.size();
   if (complete && adaptive_budget && *adaptive_budget > 0 &&
       (!control || control->allow_optional())) {
@@ -1690,12 +1906,21 @@ CancellationMethod ChannelDecoder<Mode>::subtract_reference(
 }
 
 template <typename Mode>
-void ChannelDecoder<Mode>::load_window(dec_data const& data, int position, int count) {
+void ChannelDecoder<Mode>::load_window(dec_data const& data, int position, int count,
+                                       bool chronological) {
   invalidate_transforms();
   samples_.fill(0.0f);
+  missing_prefix_ = chronological ? std::max(0, -position) : 0;
+  if (chronological) {
+    std::copy_n(data.samples.begin() + std::max(0, position), count - missing_prefix_,
+                samples_.begin() + missing_prefix_);
+    contiguous_samples_ = count;
+    return;
+  }
   int const first = std::min(count, kJs8NtMax * kJs8RxSampleRate - position);
   std::copy_n(data.samples.begin() + position, first, samples_.begin());
-  std::copy_n(data.samples.begin(), count - first, samples_.begin() + first);
+  if (first < count)
+    std::copy_n(data.samples.begin(), count - first, samples_.begin() + first);
   contiguous_samples_ = first;
 }
 
@@ -1729,13 +1954,18 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
   sic_timing_out_ = data.sic_timing_out[static_cast<std::size_t>(Mode::bit_index)];
 
   if (control.is_canceled()) return 0;
-  int const pos = std::max(0, position);
+  int const pos = data.primary ? position : std::max(0, position);
   int const count = std::clamp(size, 0, Mode::nmax);
-  if (pos >= kJs8NtMax * kJs8RxSampleRate || count == 0) return 0;
+  if (pos >= kJs8NtMax * kJs8RxSampleRate || count <= std::max(0, -pos)) return 0;
 
-  if (data.params.syncStats) emit(events::SyncStart{pos, count});
+  if (data.params.syncStats) {
+    constexpr auto ring_size = kJs8NtMax * kJs8RxSampleRate;
+    auto const ring_pos = data.primary ?
+        (data.primary->snapshot->identity().first_sample % ring_size + pos) % ring_size : pos;
+    emit(events::SyncStart{static_cast<int>((ring_pos + ring_size) % ring_size), count});
+  }
 
-  load_window(data, pos, count);
+  load_window(data, pos, count, data.primary != nullptr);
   if (alternate) {
     alternate->position = pos;
     alternate->count = count;
@@ -1745,15 +1975,12 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
 
   Frame::Map decoded;
   reported_.clear();
+  auto* const primary = data.primary ? &data.primary->submodes[Mode::bit_index] : nullptr;
+  auto* const timing = primary && data.detailed_diagnostics ? &primary->stats : nullptr;
+  std::size_t next_candidate = 0;
   int rescue_budget = 32;
   int adaptive_budget = 4;
-  RetryBudget retry_budget{data.params.ldpc_rescue ? 4 : 0,
-                           data.params.aided_redemodulation ? 2 : 0,
-                           data.params.adaptive_whitening ? 4 : 0,
-                           data.params.quadratic_phase ? 3 : 0,
-                           (data.params.coherent_sequence_symbols == 2 ||
-                            data.params.coherent_sequence_symbols == 3) ? 4 : 0,
-                           data.params.coherent_sequence_symbols};
+  auto retry_budget = retry_budget_for(data.params);
 
   for (int pass = 1; pass <= 3; ++pass) {
     if (control.is_canceled()) break;
@@ -1762,8 +1989,13 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
       acquisition->extra.clear();
       acquisition->refined.clear();
     }
+    StageTimer acquisition_timer{timing ? &timing->acquisition : nullptr};
     auto candidates = find_candidates(data.params.nfa, data.params.nfb, &control,
                                        CandidateSearch::Ordinary, &data.params, acquisition);
+    if (primary) {
+      ++primary->stats.passes;
+      primary->stats.candidates += candidates.size();
+    }
     if (candidates.empty()) break;
 
     int const preferred = data.params.nfqso;
@@ -1779,12 +2011,26 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
     // Candidates in this pass share this spectrum even if subtraction
     // invalidates it for the next pass.
     prepare_baseband();
+    acquisition_timer.stop();
+    // All fine observations in this pass use this baseband input generation,
+    // even after a cancellation changes the audio for the next pass.
+    auto const generation = primary ? primary->cancellations.size() : 0;
 
     bool const subtract = pass < 3;
     bool changed = false;
 
-    for (auto candidate : candidates) {
+    auto const ordinary_candidates = candidates.size();
+    for (std::size_t index = 0; ; ++index) {
+      // The extra candidates are report-only. Try them when this is the
+      // last ordinary pass so they cannot multiply the per-submode limit.
+      if (index == ordinary_candidates && primary && acquisition && (pass == 3 || !changed)) {
+        candidates.insert(candidates.end(), acquisition->extra.begin(), acquisition->extra.end());
+        primary->stats.candidates += acquisition->extra.size();
+      }
+      if (index == candidates.size()) break;
       if (control.is_canceled()) break;
+      auto const& candidate = candidates[index];
+      bool const extra = index >= ordinary_candidates;
       float frequency = candidate.frequency;
       float offset = candidate.offset;
       int hard_errors = -1;
@@ -1792,15 +2038,42 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
       IterativeCandidate saved;
       IterativeCapture capture{iterative && iterative->candidates.size() < kIterativeAttemptLimit
                                    ? &saved : nullptr};
+      auto report = [&](Frame frame) {
+        int const rounded_snr = static_cast<int>(std::round(snr));
+        auto [slot, inserted] = decoded.try_emplace(std::move(frame), rounded_snr);
+        if (!inserted && (primary || slot->second >= rounded_snr)) {
+          if (primary) ++primary->stats.duplicate_frames;
+          return;
+        }
+        if (!inserted) slot->second = rounded_snr;
+        if (primary) ++primary->stats.frames_by_pass[pass - 1];
+        events::Decoded event{data.params.utc, rounded_snr, offset - Mode::start_seconds,
+                             frequency, slot->first.text, slot->first.type,
+                             1.0f - hard_errors / 60.0f, Mode::event_mode};
+        if (primary) {
+          event.primary = true;
+          event.snapshot_sequence = data.primary->snapshot->identity().sequence;
+          if (extra) ++acquisition->stats.recoveries;
+        }
+        emit(event);
+        reported_.push_back({frequency, offset, slot->first});
+      };
+      // No per-candidate callback allocation on the Legacy path.
+      std::function<void(Frame const&)> immediate;
+      if (primary) immediate = report;
+      std::optional<PrimaryAttempt> attempt;
+      if (primary) attempt.emplace(PrimaryAttempt{*primary, timing, immediate,
+                                                  pass, generation, next_candidate});
 
-      auto result = attempt_decode(data.params.syncStats, subtract, frequency,
+      if (extra) ++acquisition->stats.attempts;
+      auto result = attempt_decode(data.params.syncStats, subtract && !extra, frequency,
                                    offset, hard_errors, snr, rescue_budget, emit,
                                    SymbolTracking::Disabled, count, nullptr, &control, nullptr,
                                     data.params.coherent_likelihood,
                                     data.params.adaptive_sic ? &adaptive_budget : nullptr,
                                      &retry_budget, iterative ? &capture : nullptr,
-                                      data.params.ldpc_damping, acquisition, false,
-                                       &data.params, alternate);
+                                      data.params.ldpc_damping, acquisition, extra,
+                                       &data.params, alternate, nullptr, attempt ? &*attempt : nullptr);
       if (!result) {
         if (capture.captured) iterative->candidates.push_back(std::move(saved));
         else if (capture.eligible && !control.is_canceled()) ++iterative->stats.budget_skipped;
@@ -1808,21 +2081,7 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
       }
       changed |= result->subtracted;
 
-      int const rounded_snr = static_cast<int>(std::round(snr));
-      auto [slot, inserted] = decoded.try_emplace(std::move(result->frame), rounded_snr);
-      if (!inserted && slot->second >= rounded_snr) continue;
-
-      if (!inserted) slot->second = rounded_snr;
-
-      emit(events::Decoded{data.params.utc,
-                           rounded_snr,
-                           offset - Mode::start_seconds,
-                           frequency,
-                           slot->first.text,
-                           slot->first.type,
-                           1.0f - hard_errors / 60.0f,
-                           Mode::event_mode});
-      reported_.push_back({frequency, offset, slot->first});
+      if (!primary) report(std::move(result->frame));
     }
 
     // Another pass is only useful if the audio changed. A BP decode can
@@ -1830,8 +2089,36 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
     if (!changed) break;
   }
 
+  if (primary) {
+    StageTimer handoff{timing ? &timing->handoff : nullptr};
+    primary->residual.assign(samples_.begin() + missing_prefix_, samples_.begin() + count);
+    std::erase_if(primary->unresolved, [&](auto const& candidate) {
+      return std::any_of(reported_.begin(), reported_.end(), [&](auto const& frame) {
+        return same_candidate(candidate, frame.frequency, frame.offset - Mode::start_seconds,
+                              Mode::step_seconds / 4);
+      });
+    });
+  }
+
   // Run optional tracking only after every established SIC pass. Its separate
   // budgets cannot consume legacy rescue work or change legacy subtraction.
+  recover_tracking(data, count, decoded, emit, tracked_cancellations,
+                   control, acquisition, alternate);
+
+  auto const decoded_count = decoded.size();
+  if (deferred && !control.is_canceled()) *deferred = {count, std::move(decoded)};
+  // Optional observation hook: publish the final residual window for tests
+  // and diagnostics. Null hooks leave Legacy behavior unchanged.
+  if (auto* residual = data.residual_out[static_cast<std::size_t>(Mode::bit_index)])
+    *residual = std::vector<float>(samples_.begin(), samples_.begin() + count);
+  return decoded_count;
+}
+
+template <typename Mode>
+void ChannelDecoder<Mode>::recover_tracking(
+    dec_data const& data, int count, Frame::Map& decoded, EventEmitter const& emit,
+    std::size_t& tracked_cancellations, DecodeControl const& control,
+    AcquisitionWindow* acquisition, AlternateSicWindow* alternate, std::size_t* attempts) {
   if (data.params.symbol_tracking == SymbolTracking::Frequency ||
       data.params.symbol_tracking == SymbolTracking::Timing ||
       data.params.symbol_tracking == SymbolTracking::Both) {
@@ -1863,6 +2150,7 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
           float frequency = candidate.frequency + bin_shift * (12000.0f / Mode::nsps);
           if (frequency < 100.0f || frequency > 4910.0f) continue;
           --tracking_budget;
+          if (attempts) ++*attempts;
           float offset = candidate.offset, snr = 0.0f;
           int hard_errors = -1;
           std::optional<decoder::TrackedTrajectory> trajectory;
@@ -1905,8 +2193,9 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
         auto residual = decoder::cancel_tracked_reference(
             std::span<float const>(samples_.data(), static_cast<std::size_t>(count)), reference, Mode::nsps, &control);
         if (residual.residual.empty() || !control.allow_optional()) continue;
-         std::copy(residual.residual.begin(), residual.residual.end(), samples_.begin());
-         invalidate_transforms();
+        std::copy(residual.residual.begin() + missing_prefix_, residual.residual.end(),
+                  samples_.begin() + missing_prefix_);
+        invalidate_transforms();
         if (alternate)
           alternate->record({identity, trajectory, 0, CancellationMethod::Tracked});
         ++tracked_cancellations;
@@ -1919,14 +2208,227 @@ std::size_t ChannelDecoder<Mode>::operator()(dec_data const& data, int position,
       }
     }
   }
+}
 
-  auto const decoded_count = decoded.size();
-  if (deferred && !control.is_canceled()) *deferred = {count, std::move(decoded)};
-  // Optional observation hook: publish the final residual window for tests
-  // and diagnostics. Null hooks keep the existing behavior with no overhead.
-  if (auto* residual = data.residual_out[static_cast<std::size_t>(Mode::bit_index)])
-    *residual = std::vector<float>(samples_.begin(), samples_.begin() + count);
-  return decoded_count;
+template <typename Mode>
+bool ChannelDecoder<Mode>::recover_enhanced(
+    dec_data const& data, int position, int count, PrimarySubmodeResult const& input,
+    std::span<events::Decoded const> established, std::function<void(events::Decoded)> const& emit,
+    EnhancedSubmodeStats& stats, DecodeControl const& control) {
+  if (input.unresolved.empty() || !control.allow_optional()) return true;
+  if (input.unresolved.size() > PrimarySubmodeResult::candidate_limit ||
+      input.cancellations.size() > 2 * kMaxCandidates ||
+      input.residual.size() != static_cast<std::size_t>(count - std::max(0, -position)))
+    return false;
+
+  // Work in commit order so each historical cancellation is replayed at most
+  // once. The exact final residual is already available for the last group.
+  std::vector<RecoveryCandidate const*> candidates;
+  candidates.reserve(input.unresolved.size());
+  for (auto const& candidate : input.unresolved) {
+    if (candidate.residual_generation > input.cancellations.size() ||
+        !std::isfinite(candidate.acquisition_frequency) ||
+        candidate.acquisition_frequency < 100.0f - Mode::bin_hz ||
+        candidate.acquisition_frequency > 4910.0f + Mode::bin_hz ||
+        !std::isfinite(candidate.acquisition_xdt) ||
+        std::abs(candidate.acquisition_xdt) > Mode::tx_seconds ||
+        !std::isfinite(candidate.linear_baseline) || candidate.linear_baseline <= 0 ||
+        !std::isfinite(candidate.sync) ||
+        candidate.costas_matches < kOsdMinSyncMatches || candidate.costas_matches > 21 ||
+        (!candidate.llrs && candidate.failed_parity_checks != 88) ||
+        (candidate.llrs &&
+         (candidate.demodulation_pass < 1 || candidate.demodulation_pass > 5 ||
+          candidate.failed_parity_checks < 1 || candidate.failed_parity_checks > 14 ||
+          !std::ranges::all_of(*candidate.llrs, [](float v) { return std::isfinite(v); }) ||
+          !std::ranges::all_of(candidate.near_miss_bits, [](int bit) { return bit == 0 || bit == 1; }))))
+      return false;
+    candidates.push_back(&candidate);
+  }
+  std::stable_sort(candidates.begin(), candidates.end(), [](auto* a, auto* b) {
+    if (a->residual_generation != b->residual_generation)
+      return a->residual_generation < b->residual_generation;
+    return stronger_candidate(*a, *b);
+  });
+
+  std::vector<events::Decoded> known;
+  reported_.clear();
+  Frame::Map decoded;
+  for (auto const& frame : established) {
+    if (frame.mode != Mode::event_mode) continue;
+    Frame identity{frame.type, frame.data};
+    decoded.try_emplace(identity, frame.snr);
+    reported_.push_back({frame.frequency, frame.xdt + Mode::start_seconds, std::move(identity)});
+    known.push_back(frame);
+  }
+  auto publish = [&](events::Decoded frame) {
+    Frame identity{frame.type, frame.data};
+    if (!control.allow_optional() || decoded.contains(identity)) return;
+    decoded.try_emplace(identity, frame.snr);
+    reported_.push_back({frame.frequency, frame.xdt + Mode::start_seconds, std::move(identity)});
+    known.push_back(frame);
+    ++stats.recovered;
+    emit(std::move(frame));
+  };
+
+  load_window(data, position, count, true);
+  std::size_t generation = 0;
+  auto retries = retry_budget_for(data.params);
+  IterativeWindow iterative;
+  std::size_t iterative_candidates = 0;
+  EventEmitter const ignore_event = [](events::Variant const&) {};
+  int no_rescue = 0;
+  for (auto const* candidate : candidates) {
+    if (!control.allow_optional()) break;
+    if (generation != candidate->residual_generation &&
+        candidate->residual_generation == input.cancellations.size()) {
+      if (!std::ranges::all_of(input.residual, [](float v) { return std::isfinite(v); })) return false;
+      std::copy(input.residual.begin(), input.residual.end(), samples_.begin() + missing_prefix_);
+      invalidate_transforms();
+      generation = input.cancellations.size();
+    }
+    while (generation < candidate->residual_generation) {
+      if (!control.allow_optional()) return true;
+      auto const& replay = input.cancellations[generation];
+      if (!valid_primary_cancellation<Mode>(replay, count)) return false;
+      if (subtract_filter_samples_ != replay.filter_samples) {
+        build_subtraction_filter(replay.filter_samples);
+        subtract_filter_samples_ = replay.filter_samples;
+      }
+      std::array<int, kChannelSymbols> tones{};
+      legacy_encode(replay.type, kCostas, replay.frame.c_str(), tones.data());
+      auto const reference = make_reference(tones, replay.frequency);
+      decoder::TrackedTrajectory const seed{12000.0, Mode::nsps,
+          static_cast<double>(replay.start_sample), replay.frequency};
+      if (subtract_reference(reference, replay.start_sample, tones, seed, count, nullptr, &control)
+          != CancellationMethod::Fixed) return false;
+      ++generation;
+      ++stats.cancellations_replayed;
+    }
+    if (!control.allow_optional()) break;
+    prepare_baseband();
+    if (!control.allow_optional()) break;
+    float frequency = candidate->acquisition_frequency;
+    float offset = candidate->acquisition_xdt;
+    float snr = 0.0f;
+    int hard_errors = -1;
+    EnhancedAttempt enhanced{*candidate};
+    IterativeCandidate saved;
+    IterativeCapture capture{data.params.iterative_demapping &&
+        iterative_candidates < kIterativeAttemptLimit ? &saved : nullptr};
+    ++stats.candidates_attempted;
+    auto const outcome = attempt_decode(false, false, frequency, offset, hard_errors, snr, no_rescue,
+        ignore_event, SymbolTracking::Disabled, count, nullptr, &control, nullptr,
+        data.params.coherent_likelihood, nullptr, &retries, capture.candidate ? &capture : nullptr,
+        data.params.ldpc_damping, nullptr, false, nullptr, nullptr, nullptr, nullptr, &enhanced);
+    if (outcome && enhanced.strategy != events::RecoveryStrategy::None) {
+      events::Decoded event{data.params.utc, static_cast<int>(std::round(snr)),
+          offset - Mode::start_seconds, frequency, outcome->frame.text, outcome->frame.type,
+          1.0f - hard_errors / 60.0f, Mode::event_mode};
+      event.enhanced_recovery = enhanced.strategy;
+      publish(std::move(event));
+    } else if (capture.captured && control.allow_optional()) {
+      ++iterative_candidates;
+      iterative.candidates.clear();
+      iterative.candidates.push_back(std::move(saved));
+      iterative_recovery(data, iterative, known, [&](events::Variant const& event) {
+        if (auto const* frame = std::get_if<events::Decoded>(&event)) {
+          auto output = *frame;
+          output.enhanced_recovery = events::RecoveryStrategy::IterativeDemapping;
+          publish(std::move(output));
+        }
+      }, control);
+    }
+  }
+  return true;
+}
+
+template <typename Mode>
+bool ChannelDecoder<Mode>::recover_deep(
+    dec_data const& data, int position, int count, PrimarySubmodeResult const& input,
+    std::span<events::Decoded const> established, std::function<void(events::Decoded)> const& emit,
+    DeepSubmodeStats& stats, DecodeControl const& control) {
+  if (!control.allow_optional()) return true;
+  int const leading = std::max(0, -position);
+  if (input.residual.size() != static_cast<std::size_t>(count - leading) ||
+      !std::ranges::all_of(input.residual, [](float sample) { return std::isfinite(sample); }))
+    return false;
+
+  AlternateSicWindow replay;
+  replay.position = position;
+  replay.count = count;
+  replay.chronological = true;
+  if (!input.cancellations.empty())
+    replay.primary_filter_length = input.cancellations.front().filter_samples;
+  auto const replay_limit = static_cast<std::size_t>(
+      std::clamp(data.params.alternate_sic_replay_limit, 0, 32));
+  replay.incomplete = input.cancellations.size() > replay_limit;
+  if (!replay.incomplete && (data.params.alternate_sic_residual || data.params.adaptive_sic)) {
+    for (auto const& entry : input.cancellations) {
+      if (!valid_primary_cancellation<Mode>(entry, count) || !std::isfinite(entry.xdt)) return false;
+      replay.records.push_back({
+          {entry.frequency, entry.xdt + Mode::start_seconds, {entry.type, entry.frame}},
+          {12000.0, Mode::nsps, static_cast<double>(entry.start_sample), entry.frequency},
+          entry.filter_samples, CancellationMethod::Fixed});
+    }
+  }
+
+  using Strategy = events::DeepRecoveryStrategy;
+  reported_.clear();
+  std::vector<events::Decoded> known;
+  Frame::Map reported;
+  DeepSyncWindow deep{count, {}};
+  for (auto const& frame : established) {
+    if (frame.mode != Mode::event_mode) continue;
+    Frame id{frame.type, frame.data};
+    reported.try_emplace(id, frame.snr);
+    deep.decoded.try_emplace(std::move(id), frame.snr);
+    known.push_back(frame);
+  }
+  auto publish = [&](events::Variant const& event, Strategy strategy) {
+    auto const* frame = std::get_if<events::Decoded>(&event);
+    if (!frame || !control.allow_optional() ||
+        !reported.try_emplace(Frame{frame->type, frame->data}, frame->snr).second)
+      return;
+    auto output = *frame;
+    output.deep_recovery = strategy;
+    known.push_back(output);
+    emit(std::move(output));
+  };
+
+  load_window(data, position, count, true);
+  auto restore_residual = [&] {
+    std::copy(input.residual.begin(), input.residual.end(), samples_.begin() + leading);
+    invalidate_transforms();
+  };
+  restore_residual();
+  recover_tracking(data, count, deep.decoded, [&](events::Variant const& event) {
+    auto const* frame = std::get_if<events::Decoded>(&event);
+    if (frame)
+      publish(event, frame->after_tracked_sic ? Strategy::TrackedSic : Strategy::Tracking);
+  }, stats.tracked_cancellations, control, nullptr, nullptr, &stats.tracking_attempts);
+  if (data.params.deep_sync && control.allow_optional())
+    deep_sync(data, deep, [&](events::Variant const& event) {
+      publish(event, Strategy::DeepCostas);
+    }, control, &stats.deep_costas_attempts);
+
+  // Residual experiments each start from original audio and replay the
+  // primary history, not work done by a different Tier 3 strategy.
+  if (stats.tracked_cancellations && control.allow_optional()) restore_residual();
+  if (data.params.alternate_sic_residual && control.allow_optional()) {
+    recover_alternate(data, replay, known, [&](events::Variant const& event) {
+      publish(event, Strategy::AlternateResidual);
+    }, control);
+    stats.alternate = replay.stats;
+  }
+  if (data.params.adaptive_sic && control.allow_optional()) {
+    replay.stats = {};
+    replay.adaptive_replay = true;
+    recover_alternate(data, replay, known, [&](events::Variant const& event) {
+      publish(event, Strategy::AdaptiveResidual);
+    }, control);
+    stats.adaptive = replay.stats;
+  }
+  return true;
 }
 
 template <typename Mode>
@@ -1935,11 +2437,12 @@ std::size_t ChannelDecoder<Mode>::recover_alternate(
     std::span<events::Decoded const> established, EventEmitter emit, DecodeControl const& control) {
   using Skip = events::AlternateSicStats::Skip;
   auto& stats = window.stats;
-  int const alternate_filter = std::clamp(data.params.alternate_sic_filter_length, 2, Mode::nmax);
+  int const alternate_filter = window.adaptive_replay ? window.primary_filter_length :
+      std::clamp(data.params.alternate_sic_filter_length, 2, Mode::nmax);
   int const candidate_limit = std::clamp(data.params.alternate_sic_candidate_limit, 0, 32);
   if (window.incomplete) stats.skip = Skip::IncompleteHistory;
   else if (window.records.empty()) stats.skip = Skip::NoCancellation;
-  else if (alternate_filter == window.primary_filter_length ||
+  else if ((!window.adaptive_replay && alternate_filter == window.primary_filter_length) ||
            std::none_of(window.records.begin(), window.records.end(), [](auto const& record) {
              return record.method == CancellationMethod::Fixed;
            })) stats.skip = Skip::SameFilter;
@@ -1954,7 +2457,7 @@ std::size_t ChannelDecoder<Mode>::recover_alternate(
     for (std::size_t index = 0; index < window.records.size(); ++index) {
       auto const& record = window.records[index];
       if (record.method != CancellationMethod::Fixed) continue;
-      if (!data.params.alternate_sic_quality_selection) {
+      if (window.adaptive_replay || !data.params.alternate_sic_quality_selection) {
         replace_filter[index] = true;
         continue;
       }
@@ -1976,7 +2479,11 @@ std::size_t ChannelDecoder<Mode>::recover_alternate(
         for (int i = begin; i < end; ++i) {
           auto const ref = std::conj(std::complex<double>(reference[i]));
           int const sample = epoch + i;
-          original += static_cast<double>(data.samples[(window.position + sample) % capture_size]) * ref;
+          int const original_index = window.position + sample;
+          if (!window.chronological || original_index >= 0) {
+            auto const index = window.chronological ? original_index : original_index % capture_size;
+            original += static_cast<double>(data.samples[index]) * ref;
+          }
           remaining += static_cast<double>(samples_[sample]) * ref;
         }
         original_power += std::norm(original) / (end - begin);
@@ -1989,9 +2496,10 @@ std::size_t ChannelDecoder<Mode>::recover_alternate(
 
     auto scratch = std::make_unique<ChannelDecoder<Mode>>();
     stats.scratch_decoder_bytes = sizeof(ChannelDecoder<Mode>);
-    scratch->load_window(data, window.position, window.count);
+    scratch->load_window(data, window.position, window.count, window.chronological);
     using Band = std::pair<int, int>;
     std::vector<Band> bands;
+    int adaptive_replay_budget = 4;
     for (std::size_t index = 0; index < window.records.size(); ++index) {
       if (!optional.allow_optional()) return Skip::Budget;
       auto const& record = window.records[index];
@@ -2016,16 +2524,19 @@ std::size_t ChannelDecoder<Mode>::recover_alternate(
         auto const reference = scratch->make_reference(tones, record.identity.frequency);
         int const epoch = static_cast<int>(trajectory.epoch_sample);
         bool const replace = replace_filter[index];
-        int const filter = replace ? alternate_filter : record.filter_length;
+        int const filter = replace && !window.adaptive_replay ? alternate_filter : record.filter_length;
         if (scratch->subtract_filter_samples_ != filter) {
           scratch->build_subtraction_filter(filter);
           scratch->subtract_filter_samples_ = filter;
         }
         int adaptive_budget = 1;
-        accepted = scratch->subtract_reference(reference, epoch,
-            tones, trajectory, window.count, adaptive ? &adaptive_budget : nullptr,
-            &optional, adaptive) == record.method;
-        if (replace && accepted) ++stats.filter_replacements;
+        auto const method = scratch->subtract_reference(reference, epoch, tones, trajectory,
+            window.count, window.adaptive_replay ? &adaptive_replay_budget :
+                adaptive ? &adaptive_budget : nullptr, &optional, adaptive);
+        bool const upgraded = window.adaptive_replay && method == CancellationMethod::Adaptive;
+        accepted = upgraded || method == record.method;
+        if (upgraded) ++stats.adaptive_replayed;
+        if (!window.adaptive_replay && replace && accepted) ++stats.filter_replacements;
         if (replace && data.params.alternate_sic_targeted) {
           int const margin = std::max(30, 8 * kJs8RxSampleRate / Mode::nsps);
           int const center = static_cast<int>(std::lround(record.identity.frequency));
@@ -2042,6 +2553,7 @@ std::size_t ChannelDecoder<Mode>::recover_alternate(
       if (record.method == CancellationMethod::Adaptive) ++stats.adaptive_replayed;
       if (record.method == CancellationMethod::Tracked) ++stats.tracked_replayed;
     }
+    if (window.adaptive_replay && stats.adaptive_replayed == 0) return Skip::NoOpportunity;
 
     for (int i = 0; i < window.count; ++i) {
       double const primary = samples_[i], alternate = scratch->samples_[i];
@@ -2272,7 +2784,8 @@ std::size_t ChannelDecoder<Mode>::iterative_recovery(
 
 template <typename Mode>
 std::size_t ChannelDecoder<Mode>::deep_sync(dec_data const& data, DeepSyncWindow& window,
-                                            EventEmitter emit, DecodeControl const& control) {
+                                            EventEmitter emit, DecodeControl const& control,
+                                            std::size_t* attempts_out) {
   int const available = std::min(Mode::ds_fft_out, window.count / Mode::downsample_factor);
   // Two complete Costas blocks need at least 36 + 7 symbols of observed time.
   if (available < 43 * Mode::downsample_sps || !control.allow_optional()) return 0;
@@ -2321,6 +2834,7 @@ std::size_t ChannelDecoder<Mode>::deep_sync(dec_data const& data, DeepSyncWindow
               std::abs(hypothesis.peak.frame_start - other->peak.frame_start) <= Mode::quarter_symbol;
         })) continue;
     attempted[attempts++] = &hypothesis;
+    if (attempts_out) ++*attempts_out;
 
     float frequency = hypothesis.seed_frequency;
     float offset = 0.0f, snr = 0.0f;
@@ -2348,7 +2862,36 @@ std::size_t legacy_decode(DecodeState const& state,
   return decode_with_control(state, std::move(emit_fn), DecodeControl{});
 }
 
-std::size_t decode_with_control(DecodeState const& state,
+namespace {
+
+struct DecoderScratch {
+  std::unique_ptr<ChannelDecoder<ProfileA>> a;
+  std::unique_ptr<ChannelDecoder<ProfileB>> b;
+  std::unique_ptr<ChannelDecoder<ProfileC>> c;
+  std::unique_ptr<ChannelDecoder<ProfileE>> e;
+  std::unique_ptr<ChannelDecoder<ProfileI>> i;
+  bool in_use = false;
+
+  template <typename Run>
+  bool run_recovery(DecodeParams const& params, Run const& run) {
+    return run(i, params.kposI, params.kszI, 4) &&
+        run(e, params.kposE, params.kszE, 3) && run(c, params.kposC, params.kszC, 2) &&
+        run(b, params.kposB, params.kszB, 1) && run(a, params.kposA, params.kszA, 0);
+  }
+};
+
+struct ScratchUse {
+  explicit ScratchUse(bool& flag) : in_use(flag) { in_use = true; }
+  ~ScratchUse() { in_use = false; }
+  bool& in_use;
+};
+
+DecoderScratch& recovery_scratch() {
+  static thread_local DecoderScratch scratch;
+  return scratch;
+}
+
+std::size_t run_decode(dec_data const& state,
                           std::function<void(events::Variant const&)> emit_fn,
                           DecodeControl const& requested) {
   if (!decoder::valid_ldpc_damping(state.params.ldpc_damping)) {
@@ -2358,11 +2901,12 @@ std::size_t decode_with_control(DecodeState const& state,
     }
     return 0;
   }
-  static thread_local std::unique_ptr<ChannelDecoder<ProfileA>> decoder_a;
-  static thread_local std::unique_ptr<ChannelDecoder<ProfileB>> decoder_b;
-  static thread_local std::unique_ptr<ChannelDecoder<ProfileC>> decoder_c;
-  static thread_local std::unique_ptr<ChannelDecoder<ProfileE>> decoder_e;
-  static thread_local std::unique_ptr<ChannelDecoder<ProfileI>> decoder_i;
+  static thread_local DecoderScratch cached;
+  // An offline host can invoke another decode from a synchronous report.
+  DecoderScratch nested;
+  auto& scratch = cached.in_use ? nested : cached;
+  ScratchUse use{scratch.in_use};
+  auto& [decoder_a, decoder_b, decoder_c, decoder_e, decoder_i, in_use] = scratch;
 
   std::vector<events::Decoded> established;
   std::vector<events::Decoded> alternate_reports;
@@ -2371,10 +2915,11 @@ std::size_t decode_with_control(DecodeState const& state,
   bool const iterative_enabled = state.params.iterative_demapping;
   bool const acquisition_enabled = state.params.secondary_timing_peaks ||
       state.params.time_aware_candidate_suppression;
-  bool collect_acquisition_reports = acquisition_enabled;
+  bool collect_acquisition_reports = acquisition_enabled && !state.primary;
   std::vector<events::Decoded> acquisition_reports;
   auto emit = [&](events::Variant const& event) {
     if (auto const* frame = std::get_if<events::Decoded>(&event)) {
+      if (state.primary) state.primary->frames.push_back(*frame);
       if (!frame->after_alternate_sic) {
         if (iterative_enabled && !frame->iterative_demapping_used) established.push_back(*frame);
         if (collect_acquisition_reports) acquisition_reports.push_back(*frame);
@@ -2465,7 +3010,7 @@ std::size_t decode_with_control(DecodeState const& state,
     finish(decoder_b, iterative[1]);
     finish(decoder_a, iterative[0]);
   }
-  if (acquisition_enabled) {
+  if (acquisition_enabled && !state.primary) {
     // Report-only extras run after all established work, including other submodes.
     collect_acquisition_reports = false;
     auto finish = [&](auto& decoder, std::size_t mode_index) {
@@ -2492,6 +3037,8 @@ std::size_t decode_with_control(DecodeState const& state,
     finish(decoder_a, 0);
   }
   control.is_canceled();
+  if (state.primary)
+    state.primary->status = canceled ? PrimaryCompletion::Canceled : PrimaryCompletion::Complete;
   events::DecodeFinished finished{total, tracked_cancellations, skipped, canceled};
   if (iterative_enabled)
     for (std::size_t i = 0; i < iterative.size(); ++i)
@@ -2525,6 +3072,164 @@ std::size_t decode_with_control(DecodeState const& state,
   collect_timing(decoder_i, 4, ProfileI::bit_index);
   emit(finished);
   return total;
+}
+
+}  // namespace
+
+std::size_t decode_with_control(DecodeState const& state, EventEmitter emit,
+                                DecodeControl const& requested) {
+  return run_decode({state.samples, state.params, state.residual_out, state.sic_timing_out,
+                     state.alternate_residual_out}, std::move(emit), requested);
+}
+
+std::shared_ptr<DecodeSnapshot const> DecodeSnapshot::create(
+    std::vector<std::int16_t> samples, DecodeParams params,
+    DecodeCaptureIdentity identity, std::int64_t drift_ms) {
+  if (samples.size() > max_samples ||
+      (params.nsubmodes & ~31) != 0 ||
+      identity.first_sample < std::numeric_limits<std::int64_t>::min() +
+          static_cast<std::int64_t>(max_samples) ||
+      identity.first_sample > std::numeric_limits<std::int64_t>::max() -
+          static_cast<std::int64_t>(samples.size())) return {};
+  std::array const starts{params.kposA, params.kposB, params.kposC, params.kposE, params.kposI};
+  std::array const sizes{params.kszA, params.kszB, params.kszC, params.kszE, params.kszI};
+  constexpr std::array max_sizes{ProfileA::nmax, ProfileB::nmax, ProfileC::nmax,
+                                ProfileE::nmax, ProfileI::nmax};
+  for (std::size_t i = 0; i < starts.size(); ++i) {
+    if (!(params.nsubmodes & (1 << i))) continue;
+    auto const end = static_cast<std::int64_t>(starts[i]) + sizes[i];
+    if (sizes[i] <= 0 || sizes[i] > max_sizes[i] ||
+        end <= 0 || end > static_cast<std::int64_t>(samples.size())) return {};
+  }
+  // A caller can move in a small slice of a previously large capture buffer.
+  // Do not retain the unused allocation with the published snapshot.
+  if (samples.capacity() > max_samples) {
+    std::vector<std::int16_t> bounded(samples.begin(), samples.end());
+    samples.swap(bounded);
+  }
+  return std::shared_ptr<DecodeSnapshot const>(
+      new DecodeSnapshot(std::move(samples), params, identity, drift_ms));
+}
+
+PrimaryDecodeResult decode_primary(std::shared_ptr<DecodeSnapshot const> snapshot,
+                                   EventEmitter emit, DecodeControl const& control,
+                                   bool detailed_diagnostics) {
+  PrimaryDecodeResult result;
+  result.snapshot = std::move(snapshot);
+  if (!result.snapshot) return result;
+  auto const start = DecodeClock::now();
+  auto const params = primary_policy(result.snapshot->params());
+  dec_data const data{result.snapshot->samples(), params, {}, {}, {}, &result, detailed_diagnostics};
+  auto forward = [&](events::Variant const& event) {
+    if (!result.first_frame && std::holds_alternative<events::Decoded>(event))
+      result.first_frame = std::chrono::duration_cast<Microseconds>(DecodeClock::now() - start);
+    if (emit) emit(event);
+  };
+  run_decode(data, forward, DecodeControl{control.cancel_requested, {}});
+  result.elapsed = std::chrono::duration_cast<Microseconds>(DecodeClock::now() - start);
+  return result;
+}
+
+EnhancedDecodeResult recover_enhanced(PrimaryDecodeResult const& primary,
+    std::function<void(events::Decoded const&)> emit, DecodeControl const& requested) {
+  EnhancedDecodeResult result;
+  if (primary.status != PrimaryCompletion::Complete || !primary.snapshot ||
+      primary.frames.size() > 5 * (3 * kMaxCandidates + 32) ||
+      !decoder::valid_ldpc_damping(primary.snapshot->params().ldpc_damping)) return result;
+
+  auto const start = DecodeClock::now();
+  bool denied = false;
+  DecodeControl const control{requested.cancel_requested, [&] {
+    if (!denied) denied = !requested.allow_optional();
+    return !denied;
+  }};
+  auto& cached = recovery_scratch();
+  DecoderScratch nested;
+  auto& scratch = cached.in_use ? nested : cached;
+  ScratchUse use{scratch.in_use};
+  auto const& snapshot = *primary.snapshot;
+  result.snapshot = primary.snapshot;
+  auto const& params = snapshot.params();
+  dec_data const data{snapshot.samples(), params};
+  auto publish = [&](events::Decoded frame) {
+    frame.snapshot_sequence = snapshot.identity().sequence;
+    frame.capture_drift_ms = snapshot.drift_ms();
+    result.frames.push_back(std::move(frame));
+    if (emit) emit(result.frames.back());
+  };
+  auto run = [&](auto& decoder, int position, int count, std::size_t index) {
+    auto const& input = primary.submodes[index];
+    if (!(params.nsubmodes & (1 << index)) || input.unresolved.empty() ||
+        !control.allow_optional()) return true;
+    using Decoder = typename std::remove_reference_t<decltype(decoder)>::element_type;
+    if (!decoder) decoder = std::make_unique<Decoder>();
+    return decoder->recover_enhanced(data, position, count, input, primary.frames, publish,
+                                      result.submodes[index], control);
+  };
+  bool const valid = scratch.run_recovery(params, run);
+  if (valid) {
+    if (control.is_canceled()) result.status = EnhancedCompletion::Canceled;
+    else if (denied) result.status = EnhancedCompletion::BudgetExpired;
+    else result.status = EnhancedCompletion::Complete;
+  }
+  result.elapsed = std::chrono::duration_cast<Microseconds>(DecodeClock::now() - start);
+  return result;
+}
+
+DeepDecodeResult recover_deep(PrimaryDecodeResult const& primary, EnhancedDecodeResult const* enhanced,
+    std::function<void(events::Decoded const&)> emit, DecodeControl const& requested) {
+  DeepDecodeResult result;
+  if (primary.status != PrimaryCompletion::Complete || !primary.snapshot ||
+      primary.frames.size() > 5 * (3 * kMaxCandidates + 32) ||
+      !decoder::valid_ldpc_damping(primary.snapshot->params().ldpc_damping) ||
+      (enhanced && (enhanced->snapshot != primary.snapshot ||
+                    enhanced->status == EnhancedCompletion::InvalidInput ||
+                    enhanced->frames.size() > 5 * PrimarySubmodeResult::candidate_limit)))
+    return result;
+
+  auto const start = DecodeClock::now();
+  bool denied = false;
+  DecodeControl const control{requested.cancel_requested, [&] {
+    if (!denied) denied = !requested.allow_optional();
+    return !denied;
+  }};
+  if (!control.allow_optional()) {
+    result.status = control.is_canceled() ? DeepCompletion::Canceled : DeepCompletion::BudgetExpired;
+    return result;
+  }
+
+  auto& cached = recovery_scratch();
+  DecoderScratch nested;
+  auto& scratch = cached.in_use ? nested : cached;
+  ScratchUse use{scratch.in_use};
+  auto const& snapshot = *primary.snapshot;
+  auto const& params = snapshot.params();
+  dec_data const data{snapshot.samples(), params};
+  auto established = primary.frames;
+  if (enhanced) established.insert(established.end(), enhanced->frames.begin(), enhanced->frames.end());
+  auto publish = [&](events::Decoded frame) {
+    frame.snapshot_sequence = snapshot.identity().sequence;
+    frame.capture_drift_ms = snapshot.drift_ms();
+    result.frames.push_back(std::move(frame));
+    if (emit) emit(result.frames.back());
+  };
+  auto run = [&](auto& decoder, int position, int count, std::size_t index) {
+    if (!(params.nsubmodes & (1 << index)) || !control.allow_optional()) return true;
+    auto const& input = primary.submodes[index];
+    if (!params.deep_sync && params.symbol_tracking == SymbolTracking::Disabled &&
+        (input.cancellations.empty() || (!params.alternate_sic_residual && !params.adaptive_sic)))
+      return true;
+    using Decoder = typename std::remove_reference_t<decltype(decoder)>::element_type;
+    if (!decoder) decoder = std::make_unique<Decoder>();
+    return decoder->recover_deep(data, position, count, input, established, publish,
+                                 result.submodes[index], control);
+  };
+  if (scratch.run_recovery(params, run)) {
+    if (control.is_canceled()) result.status = DeepCompletion::Canceled;
+    else result.status = denied ? DeepCompletion::BudgetExpired : DeepCompletion::Complete;
+  }
+  result.elapsed = std::chrono::duration_cast<Microseconds>(DecodeClock::now() - start);
+  return result;
 }
 
 void legacy_encode(int const type, protocol::CostasArray const& costas,
