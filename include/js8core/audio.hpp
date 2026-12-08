@@ -35,6 +35,8 @@ struct AudioInputBuffer {
 struct AudioOutputBuffer {
   std::span<std::byte> data;
   AudioFormat format;
+  // Expected device playback time of the first sample, not callback delivery.
+  // Leave unset when unavailable; TX slot and PTT timing then use callback time.
   SteadyTimePoint playback_at;
 };
 

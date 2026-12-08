@@ -30,6 +30,8 @@ public:
              std::optional<std::int64_t> playback_epoch_ms);
 
   void stop();
+  // Delay a frame whose first symbol has not been emitted by one full slot.
+  void defer_start(int period_ms);
   void set_clock_offset_ms(std::int64_t offset_ms) noexcept;
   // Retunes the remainder of an in-progress transmission without restarting
   // the symbol clock. Call from the thread that drains next_sample().

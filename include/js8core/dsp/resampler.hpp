@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <span>
@@ -21,14 +22,24 @@ public:
   int input_rate() const { return input_rate_; }
   int output_rate() const { return output_rate_; }
 
+  // Output-frame offsets from the request for a source sample to the
+  // center and the last possible output of the reconstruction filter.
+  int input_center_delay_frames() const;
+  int input_tail_frames() const;
+
   template <typename InputFn>
   void process(std::span<float> output, InputFn next_input) {
+    process_indexed(output, [&](std::size_t) { return next_input(); });
+  }
+
+  template <typename InputFn>
+  void process_indexed(std::span<float> output, InputFn next_input) {
     switch (mode_) {
       case Mode::Unconfigured:
         for (auto& v : output) v = 0.0f;
         return;
       case Mode::Passthrough:
-        for (auto& v : output) v = next_input();
+        for (std::size_t i = 0; i < output.size(); ++i) output[i] = next_input(i);
         return;
       case Mode::Upsample:
         upsample(output, next_input);
@@ -52,9 +63,9 @@ private:
       return;
     }
 
-    for (auto& v : output) {
+    for (std::size_t i = 0; i < output.size(); ++i) {
       if (phase_ == 0) {
-        ring_[ring_pos_] = next_input();
+        ring_[ring_pos_] = next_input(i);
         ring_pos_ = (ring_pos_ + 1) % static_cast<int>(ring_.size());
       }
 
@@ -65,7 +76,7 @@ private:
         int idx = (read_pos - static_cast<int>(j) + static_cast<int>(ring_.size())) % static_cast<int>(ring_.size());
         acc += static_cast<double>(taps[j]) * static_cast<double>(ring_[idx]);
       }
-      v = static_cast<float>(acc);
+      output[i] = static_cast<float>(acc);
 
       phase_ = (phase_ + 1) % factor_;
     }
@@ -78,9 +89,9 @@ private:
       return;
     }
 
-    for (auto& v : output) {
+    for (std::size_t frame = 0; frame < output.size(); ++frame) {
       for (int i = 0; i < factor_; ++i) {
-        ring_[ring_pos_] = next_input();
+        ring_[ring_pos_] = next_input(frame);
         ring_pos_ = (ring_pos_ + 1) % static_cast<int>(ring_.size());
       }
 
@@ -90,7 +101,7 @@ private:
         int idx = (read_pos - static_cast<int>(j) + static_cast<int>(ring_.size())) % static_cast<int>(ring_.size());
         acc += static_cast<double>(taps_[j]) * static_cast<double>(ring_[idx]);
       }
-      v = static_cast<float>(acc);
+      output[frame] = static_cast<float>(acc);
     }
   }
 
@@ -103,10 +114,10 @@ private:
 
     // Use a band-limited, phase-interpolated kernel instead of linear
     // interpolation, which produces strong out-of-band TX images.
-    for (auto& sample : output) {
+    for (std::size_t frame = 0; frame < output.size(); ++frame) {
       auto const center = static_cast<std::uint64_t>(frac_pos_);
       while (frac_next_input_ <= center + kFracHalf) {
-        frac_history_.push_back(next_input());
+        frac_history_.push_back(next_input(frame));
         ++frac_next_input_;
       }
       int phase = std::clamp(
@@ -122,7 +133,7 @@ private:
                frac_history_[static_cast<std::size_t>(
                    index - static_cast<std::int64_t>(frac_history_first_))];
       }
-      sample = static_cast<float>(sum);
+      output[frame] = static_cast<float>(sum);
       frac_pos_ += step_;
 
       std::uint64_t const keep_from =

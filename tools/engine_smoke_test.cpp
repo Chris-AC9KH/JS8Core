@@ -7,6 +7,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "js8core/engine.hpp"
@@ -171,8 +172,13 @@ int main() {
       return 1;
     }
     frame_energy += energy(storage);
-    if (!engine->is_transmitting()) {
-      finished = true;
+    if (frame_energy > 0.0 && !engine->is_transmitting_audio()) {
+      // The fake adapter pulls faster than real time. Once rendering ends,
+      // allow the control worker to reach the final buffer's playback time.
+      auto const deadline = SteadyClock::now() + std::chrono::seconds(1);
+      while (engine->is_transmitting() && SteadyClock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      finished = !engine->is_transmitting();
       break;
     }
   }

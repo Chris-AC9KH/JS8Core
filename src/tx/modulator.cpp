@@ -111,6 +111,12 @@ void Modulator::stop() {
   phi_ = 0.0;
 }
 
+void Modulator::defer_start(int period_ms) {
+  vox_sample_ = 0;
+  silent_frames_.store(static_cast<std::int64_t>(period_ms) * base_rate_ / 1000);
+  state_.store(State::Synchronizing);
+}
+
 float Modulator::next_sample() {
   const State state = state_.load();
   if (state == State::Idle) return 0.0f;
@@ -174,7 +180,7 @@ float Modulator::next_sample() {
   const float sample = static_cast<float>(amp_ * std::sin(phi_));
   ++ic_;
 
-  if (amp_ <= 0.0) {
+  if (static_cast<std::int64_t>(ic_) >= frame_end || amp_ <= 0.0) {
     state_.store(State::Idle);
     phi_ = 0.0;
   }

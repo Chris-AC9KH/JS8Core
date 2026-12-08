@@ -274,7 +274,8 @@ class Js8EngineImpl final : public Js8Engine {
     if (tiered_recovery_enabled())
       recovery_thread_ = std::thread([this] { recovery_loop(); });
     start_spectrum_thread();
-    if (deps_.rig) rig_thread_ = std::thread([this] { rig_loop(); });
+    if (deps_.rig || deps_.audio_out)
+      rig_thread_ = std::thread([this] { rig_loop(); });
     if (deps_.audio_out) {
       tx_shutdown_thread_ = std::thread([this] { tx_shutdown_loop(); });
     }
@@ -684,14 +685,10 @@ class Js8EngineImpl final : public Js8Engine {
       tx_settings_.audio_frequency_hz = request.audio_frequency_hz;
       tx_settings_.tx_delay_s = request.tx_delay_s;
       tx_settings_.tuning = false;
-      tx_active_.store(true);
+      reset_tx_playback_locked(true);
 
       tx_modulator_.stop();
       tx_resampler_.reset();
-      // Queue and schedule immediately to expose the legacy TX countdown
-      // before the output adapter's first callback.
-      tx_playback_epoch_ms_ = 0;
-      tx_input_sample_index_ = 0;
       start_next_frame_locked();
     }
 
@@ -726,14 +723,10 @@ class Js8EngineImpl final : public Js8Engine {
       tx_settings_.audio_frequency_hz = request.audio_frequency_hz;
       tx_settings_.tx_delay_s = request.tx_delay_s;
       tx_settings_.tuning = false;
-      tx_active_.store(true);
+      reset_tx_playback_locked(true);
 
       tx_modulator_.stop();
       tx_resampler_.reset();
-      // Queue and schedule immediately to expose the legacy TX countdown
-      // before the output adapter's first callback.
-      tx_playback_epoch_ms_ = 0;
-      tx_input_sample_index_ = 0;
       start_next_frame_locked();
     }
 
@@ -759,7 +752,7 @@ class Js8EngineImpl final : public Js8Engine {
       tx_settings_.audio_frequency_hz = audio_frequency_hz;
       tx_settings_.tx_delay_s = tx_delay_s;
       tx_settings_.tuning = true;
-      tx_active_.store(true);
+      reset_tx_playback_locked(true);
 
       tx_resampler_.reset();
       std::array<int, protocol::kJs8NumSymbols> tones{};
@@ -780,7 +773,7 @@ class Js8EngineImpl final : public Js8Engine {
     bool stop_output = false;
     {
       std::lock_guard<std::mutex> lock(tx_mutex_);
-      tx_active_.store(false);
+      reset_tx_playback_locked(false);
       tx_queue_.clear();
       tx_settings_.tuning = false;
       tx_current_.reset();
@@ -1164,12 +1157,6 @@ class Js8EngineImpl final : public Js8Engine {
   }
 
   bool start_tx_output() {
-    // Re-key for each new message even if the output stream remains open
-    // after the previous frame completed.
-    if (deps_.rig && !request_ptt(true)) {
-      report_error("Rig not online or state unavailable; TX refused");
-      return false;
-    }
     if (tx_output_started_.load()) return true;
     // Legacy API accepts a scheduled TX without an audio output dependency.
     if (!deps_.audio_out) return true;
@@ -1237,20 +1224,30 @@ class Js8EngineImpl final : public Js8Engine {
     if (tx_float_.size() < frames) tx_float_.resize(frames);
     auto const wall_now = SystemClock::now();
     auto const steady_now = SteadyClock::now();
-    auto wall_playback = wall_now;
-    if (buffer.playback_at != SteadyTimePoint{}) {
-      wall_playback += std::chrono::duration_cast<SystemClock::duration>(
-          buffer.playback_at - steady_now);
+    auto const playback = buffer.playback_at == SteadyTimePoint{}
+                              ? steady_now : buffer.playback_at;
+    if (callbacks_.on_log && buffer.playback_at == SteadyTimePoint{} && tx_active_.load() &&
+        !tx_settings_.tuning && !tx_playback_fallback_logged_) {
+      deferred_logs.emplace_back("TX playback timestamp unavailable; using callback time");
+      tx_playback_fallback_logged_ = true;
     }
-    tx_playback_epoch_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
-        wall_playback.time_since_epoch()).count();
-    tx_input_sample_index_ = 0;
-    tx_resampler_.process(std::span<float>(tx_float_.data(), frames),
-                          [this]() {
-                            float const sample = next_tx_sample_locked();
-                            ++tx_input_sample_index_;
-                            return sample;
-                          });
+    auto const frame_offset = [output_rate](std::size_t frame) {
+      return std::chrono::duration_cast<SteadyClock::duration>(
+          std::chrono::duration<double>(static_cast<double>(frame) / output_rate));
+    };
+    std::string_view tx_error;
+    std::optional<std::size_t> final_source_frame;
+    tx_resampler_.process_indexed(std::span<float>(tx_float_.data(), frames),
+        [&](std::size_t output_frame) {
+          return next_tx_sample_locked(
+              [&] {
+                auto const source_playback = playback + frame_offset(
+                    output_frame + tx_resampler_.input_center_delay_frames());
+                return std::chrono::duration_cast<std::chrono::milliseconds>(
+                    wall_now.time_since_epoch() + (source_playback - steady_now)).count();
+              },
+              output_frame, final_source_frame, tx_error);
+        });
 
     float gain = std::clamp(config_.tx_output_gain, 0.0f, 1.0f);
     if (tx_boost_enabled_.load()) gain *= static_cast<float>(kBoostGain);
@@ -1308,54 +1305,98 @@ class Js8EngineImpl final : public Js8Engine {
 
     auto const bytes_written = frames * bytes_per_sample *
                                static_cast<std::size_t>(buffer.format.channels);
+    if (final_source_frame) {
+      auto const release_at = playback + frame_offset(
+          *final_source_frame + tx_resampler_.input_tail_frames() + 1);
+      {
+        std::lock_guard<std::mutex> rig_lock(rig_mutex_);
+        tx_release_at_ = std::max(release_at, SteadyClock::now());
+      }
+      rig_cv_.notify_all();
+    }
     lock.unlock();
     for (auto const& message : deferred_logs) {
       if (callbacks_.on_log) log_info(message);
     }
+    if (!tx_error.empty()) report_error(tx_error);
     return bytes_written;
   }
 
-  float next_tx_sample_locked() {
-    if (!tx_active_.load()) return 0.0f;
+  template <typename PlaybackEpoch>
+  float next_tx_sample_locked(PlaybackEpoch playback_epoch,
+                              std::size_t output_frame,
+                              std::optional<std::size_t>& final_source_frame,
+                              std::string_view& error) {
+    if (!tx_active_.load() || tx_draining_) return 0.0f;
+    if (tx_settings_.tuning)
+      return tx_ready_.load() ? tx_modulator_.next_sample() : 0.0f;
 
-    if (tx_modulator_.is_idle()) {
+    if (tx_needs_playback_anchor_) {
+      tx_needs_playback_anchor_ = false;
+      start_current_frame_locked(playback_epoch());
+    } else if (tx_modulator_.is_idle()) {
       tx_current_.reset();
-      if (!tx_queue_.empty()) {
-        start_next_frame_locked();
-      } else if (!tx_settings_.tuning) {
+      start_next_frame_locked(playback_epoch());
+    }
+
+    if (tx_modulator_.is_active()) {
+      if (tx_ready_.load()) {
+        tx_frame_started_ = true;
+      } else if (!tx_frame_started_ && !tx_frame_deferred_) {
+        tx_frame_deferred_ = true;
+        tx_modulator_.defer_start(tx_period_ms_);
+      } else {
+        error = tx_frame_started_ ? "TX aborted: PTT readiness lost during frame"
+                                  : "TX aborted: PTT missed two frame start deadlines";
+        tx_queue_.clear();
+        tx_current_.reset();
+        tx_modulator_.stop();
         tx_active_.store(false);
-        if (deps_.rig) request_ptt(false);
+        request_ptt(false);
         return 0.0f;
       }
     }
 
-    // Readiness gates the waveform rather than rejecting a queued request.
-    // Hold the current active symbol when external PTT is not yet keyed.
-    if (tx_modulator_.is_active() && !tx_ready_.load()) return 0.0f;
-
-    return tx_modulator_.next_sample();
+    float const sample = tx_modulator_.next_sample();
+    if (tx_modulator_.is_idle() && tx_queue_.empty()) {
+      tx_draining_ = true;
+      tx_current_.reset();
+      final_source_frame = output_frame;
+    }
+    return sample;
   }
 
-  void start_next_frame_locked() {
+  void reset_tx_playback_locked(bool starting) {
+    // Queue an untimestamped frame for the UI countdown. Its actual epoch is
+    // assigned when the output adapter asks for the first source sample.
+    tx_needs_playback_anchor_ = starting && !tx_settings_.tuning;
+    tx_draining_ = false;
+    {
+      std::lock_guard<std::mutex> lock(rig_mutex_);
+      // Serialize a new key request with expiry of the preceding playback.
+      tx_release_at_.reset();
+      if (starting) enqueue_ptt_locked(true);
+      tx_active_.store(starting);
+    }
+    rig_cv_.notify_all();
+  }
+
+  void start_next_frame_locked(std::optional<std::int64_t> playback_epoch = std::nullopt) {
     if (tx_queue_.empty()) return;
-    auto const mode = submode_for_value(tx_settings_.submode);
-    if (!mode) {
-      tx_queue_.clear();
-      tx_active_.store(false);
-      return;
-    }
 
-    TxFrame frame = std::move(tx_queue_.front());
+    tx_current_ = std::move(tx_queue_.front());
     tx_queue_.pop_front();
-    tx_current_ = frame;
+    start_current_frame_locked(playback_epoch);
+  }
 
-    std::optional<std::int64_t> playback_epoch;
-    if (tx_playback_epoch_ms_ > 0) {
-      playback_epoch = tx_playback_epoch_ms_ +
-                       tx_input_sample_index_ * 1000 / kCaptureRate;
-    }
-    tx_modulator_.start(frame.tones, mode->symbol_samples, mode->start_delay_ms,
-                        mode->tx_seconds * 1000, tx_settings_.audio_frequency_hz,
+  void start_current_frame_locked(std::optional<std::int64_t> playback_epoch) {
+    auto const mode = submode_for_value(tx_settings_.submode);
+    // The transmit entry points validate the submode before queueing.
+    tx_period_ms_ = mode->tx_seconds * 1000;
+    tx_frame_started_ = false;
+    tx_frame_deferred_ = false;
+    tx_modulator_.start(tx_current_->tones, mode->symbol_samples, mode->start_delay_ms,
+                        tx_period_ms_, tx_settings_.audio_frequency_hz,
                         tx_settings_.tx_delay_s, tx_settings_.tuning,
                         vox_lead_ms_.load(), playback_epoch);
   }
@@ -1552,27 +1593,25 @@ class Js8EngineImpl final : public Js8Engine {
     tx_ready_.store(false);
   }
 
-  bool request_ptt(bool on) {
-    if (!deps_.rig) return true;
+  // Called under rig_mutex_.
+  void enqueue_ptt_locked(bool on) {
     // Offline rigs (Android's placeholder) cannot receive PTT commands.
     // Online rigs still receive PTT requests even if the host has explicitly
     // allowed audio through the legacy readiness setter.
+    if (!rig_state_known_ || !rig_state_.online || ptt_requested_ == on) return;
+    ptt_requested_ = on;
+    rig_commands_.push_back(RigCommand{on, rig_generation_});
+    ++rig_enqueued_;
+    if (on && host_tx_ready_override_.load() < 0) tx_ready_.store(false);
+  }
+
+  void request_ptt(bool on) {
+    if (!deps_.rig) return;
     {
       std::lock_guard<std::mutex> lock(rig_mutex_);
-      if (!rig_state_known_ || !rig_state_.online) {
-        // Offline/placeholder rigs cannot take PTT commands, but TX requests
-        // must be queued for Android's external PTT monitor. They stay muted
-        // until explicit host readiness, not until an implicit rig callback.
-        return true;
-      }
-      if (ptt_requested_ == on) return true;
-      ptt_requested_ = on;
-      rig_commands_.push_back(RigCommand{on, rig_generation_});
-      ++rig_enqueued_;
-      if (on && host_tx_ready_override_.load() < 0) tx_ready_.store(false);
+      enqueue_ptt_locked(on);
     }
     rig_cv_.notify_all();
-    return true;
   }
 
   void rig_loop() {
@@ -1581,7 +1620,19 @@ class Js8EngineImpl final : public Js8Engine {
       RigState desired;
       {
         std::unique_lock<std::mutex> lock(rig_mutex_);
-        rig_cv_.wait(lock, [this] { return rig_stopping_ || !rig_commands_.empty(); });
+        while (!rig_stopping_ && rig_commands_.empty()) {
+          if (!tx_release_at_) {
+            rig_cv_.wait(lock);
+          } else if (SteadyClock::now() < *tx_release_at_) {
+            // Copy the deadline: stop or a new TX can clear it while waiting.
+            auto const deadline = *tx_release_at_;
+            rig_cv_.wait_until(lock, deadline);
+          } else {
+            tx_release_at_.reset();
+            tx_active_.store(false);
+            enqueue_ptt_locked(false);
+          }
+        }
         if (rig_commands_.empty() && rig_stopping_) return;
         command = rig_commands_.front();
         rig_commands_.pop_front();
@@ -1677,13 +1728,13 @@ class Js8EngineImpl final : public Js8Engine {
   }
 
   void shutdown_rig_thread() {
-    if (!deps_.rig) return;
+    if (!rig_thread_.joinable()) return;
     {
       std::lock_guard<std::mutex> lock(rig_mutex_);
       rig_stopping_ = true;
     }
     rig_cv_.notify_all();
-    if (rig_thread_.joinable()) rig_thread_.join();
+    rig_thread_.join();
   }
 
   void start_decode_thread() {
@@ -2141,8 +2192,12 @@ class Js8EngineImpl final : public Js8Engine {
   std::vector<float> tx_float_;
   int tx_log_counter_ = 0;
   bool tx_output_logged_ = false;
-  std::int64_t tx_playback_epoch_ms_ = 0;
-  std::int64_t tx_input_sample_index_ = 0;
+  bool tx_needs_playback_anchor_ = false;
+  bool tx_playback_fallback_logged_ = false;
+  bool tx_frame_started_ = false;
+  bool tx_frame_deferred_ = false;
+  bool tx_draining_ = false;
+  int tx_period_ms_ = 0;
   std::atomic<bool> tx_active_{false};
   std::atomic<bool> tx_output_started_{false};
   std::atomic<bool> tx_ready_{true};
@@ -2172,6 +2227,7 @@ class Js8EngineImpl final : public Js8Engine {
   bool rig_state_known_{false};
   bool ptt_requested_{false};
   bool rig_stopping_{false};
+  std::optional<SteadyTimePoint> tx_release_at_;  // Protected by rig_mutex_.
   struct RigCommand {
     bool on = false;
     std::uint64_t generation = 0;

@@ -155,10 +155,13 @@ uses a windowed-sinc polyphase reconstruction filter to suppress imaging.
 If a `RigControl` adapter is supplied, it must report a connected, current
 `RigState` in its state callback before TX can begin and report confirmation
 after a PTT state change. The engine requests PTT on a control worker and
-mutes payload audio until keyed state is confirmed. It requests key-up on TX
-completion or cancellation. `RigControl::apply()` must remain nonblocking and
-preserve tuning/mode when given an otherwise unchanged state. When no rig
-adapter is supplied, PTT is the responsibility of the host application.
+waits for keyed state before starting a frame. If keying misses the start,
+the frame waits one slot; a second miss or a loss of readiness during a frame
+cancels the message. On normal completion the worker releases PTT after the
+last queued frame sample, including the resampler tail, is due to play.
+`RigControl::apply()` must remain nonblocking and preserve tuning/mode when
+given an otherwise unchanged state. When no rig adapter is supplied, the host
+manages PTT and can use `is_transmitting()` to keep it asserted through playback.
 
 RX snapshots are copied on the decode worker in bounded chunks rather than
 holding the capture mutex for the full ring. Discontinuous or stale snapshots

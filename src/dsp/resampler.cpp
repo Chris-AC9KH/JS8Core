@@ -122,6 +122,33 @@ void Resampler::configure(int input_rate, int output_rate) {
   }
 }
 
+int Resampler::input_center_delay_frames() const {
+  switch (mode_) {
+    case Mode::Upsample:
+      return static_cast<int>(taps_.size() / 2);
+    case Mode::Downsample:
+      return static_cast<int>(taps_.size() / 2) / factor_;
+    case Mode::Fractional:
+      return static_cast<int>(std::lround(kFracHalf / step_));
+    default:
+      return 0;
+  }
+}
+
+int Resampler::input_tail_frames() const {
+  switch (mode_) {
+    case Mode::Upsample:
+      return static_cast<int>(taps_.size()) - 1;
+    case Mode::Downsample:
+      return (static_cast<int>(taps_.size()) + factor_ - 2) / factor_;
+    case Mode::Fractional:
+      // A source sample enters at the leading edge of the centered kernel.
+      return static_cast<int>(std::ceil((kFracTaps - 1) / step_));
+    default:
+      return 0;
+  }
+}
+
 void Resampler::reset() {
   mode_ = Mode::Unconfigured;
   input_rate_ = 0;
