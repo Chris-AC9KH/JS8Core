@@ -9,9 +9,7 @@ namespace {
 constexpr Submode kDefaults[] = {
     {SubmodeId::A, "A", 1920, 15, 500, true},
     {SubmodeId::B, "B", 1200, 10, 200, true},
-    {SubmodeId::C, "C", 600, 6, 100, true},
     {SubmodeId::E, "E", 3840, 30, 500, true},
-    {SubmodeId::I, "I", 384, 4, 100, false},  // disabled by default
 };
 
 }  // namespace

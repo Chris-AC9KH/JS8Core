@@ -58,11 +58,9 @@ struct DecodeWindowFields {
 };
 
 constexpr std::array kDecodeWindows{
-    DecodeWindowFields{&DecodeParams::kposA, &DecodeParams::kszA},
-    DecodeWindowFields{&DecodeParams::kposB, &DecodeParams::kszB},
-    DecodeWindowFields{&DecodeParams::kposC, &DecodeParams::kszC},
-    DecodeWindowFields{&DecodeParams::kposE, &DecodeParams::kszE},
-    DecodeWindowFields{&DecodeParams::kposI, &DecodeParams::kszI},
+  DecodeWindowFields{&DecodeParams::kposA, &DecodeParams::kszA},
+  DecodeWindowFields{&DecodeParams::kposB, &DecodeParams::kszB},
+  DecodeWindowFields{&DecodeParams::kposE, &DecodeParams::kszE},
 };
 
 // AudioOutput::stop() may join the rendering thread. If a host on_log callback
@@ -81,9 +79,7 @@ std::optional<protocol::Submode> submode_for_value(int value) {
   switch (value) {
     case 0: return protocol::find(SubmodeId::A);
     case 1: return protocol::find(SubmodeId::B);
-    case 2: return protocol::find(SubmodeId::C);
     case 4: return protocol::find(SubmodeId::E);
-    case 8: return protocol::find(SubmodeId::I);
     default: return protocol::find(SubmodeId::A);
   }
 }
@@ -835,12 +831,10 @@ class Js8EngineImpl final : public Js8Engine {
   }
 
   void set_submodes(int submodes) override {
-    constexpr int known =
-        (1 << static_cast<int>(SubmodeId::A)) |
-        (1 << static_cast<int>(SubmodeId::B)) |
-        (1 << static_cast<int>(SubmodeId::C)) |
-        (1 << static_cast<int>(SubmodeId::E)) |
-        (1 << static_cast<int>(SubmodeId::I));
+      constexpr int known =
+          (1 << static_cast<int>(SubmodeId::A)) |
+          (1 << static_cast<int>(SubmodeId::B)) |
+          (1 << static_cast<int>(SubmodeId::E));
     active_submodes_.store(submodes & known);
   }
 
@@ -1063,10 +1057,6 @@ class Js8EngineImpl final : public Js8Engine {
       int required = mode.symbol_samples * protocol::kJs8NumSymbols +
                      static_cast<int>((0.5 + mode.start_delay_ms / 1000.0) * kCaptureRate);
       int retry = period;
-      if (mode.id == SubmodeId::C) {
-        required = mode.symbol_samples * protocol::kJs8NumSymbols;
-        retry = kTurboRetryFrames;
-      }
 
       slots_.push_back(SlotPlan{mode.id, period, required, retry, -1, -1, -1});
 
@@ -1087,9 +1077,7 @@ class Js8EngineImpl final : public Js8Engine {
     switch (id) {
       case SubmodeId::A: ring_.params.kposA = start; ring_.params.kszA = size; break;
       case SubmodeId::B: ring_.params.kposB = start; ring_.params.kszB = size; break;
-      case SubmodeId::C: ring_.params.kposC = start; ring_.params.kszC = size; break;
       case SubmodeId::E: ring_.params.kposE = start; ring_.params.kszE = size; break;
-      case SubmodeId::I: ring_.params.kposI = start; ring_.params.kszI = size; break;
     }
   }
 
@@ -1469,9 +1457,8 @@ class Js8EngineImpl final : public Js8Engine {
     const auto mode = submode_for_value(decoded.mode);
     if (!mode) return static_cast<int>(drift_ms);
 
-    // These are the decoder's five timestamp origins in SubmodeId order.
-    const std::array<int, 5> origins{
-        params.kposA, params.kposB, params.kposC, params.kposE, params.kposI};
+    // These are the decoder's three timestamp origins in SubmodeId order.
+    const std::array<int, 3> origins{params.kposA, params.kposB, params.kposE};
     const int origin = origins.at(static_cast<std::size_t>(mode->id));
     return detail::slot_clock::suggested_drift_ms(
         drift_ms, origin, kCaptureRate,

@@ -16,7 +16,7 @@ struct EnhancedDecodeResult {
   EnhancedCompletion status = EnhancedCompletion::InvalidInput;
   std::shared_ptr<DecodeSnapshot const> snapshot;
   std::vector<events::Decoded> frames;
-  std::array<EnhancedSubmodeStats, 5> submodes;
+  std::array<EnhancedSubmodeStats, 3> submodes;
   std::chrono::microseconds elapsed{};
 };
 
