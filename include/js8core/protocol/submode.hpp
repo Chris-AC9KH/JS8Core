@@ -7,7 +7,7 @@
 
 namespace js8core::protocol {
 
-enum class SubmodeId { A, B, C, E, I };
+enum class SubmodeId { A, B, E };
 
 struct Submode {
   SubmodeId id;

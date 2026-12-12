@@ -120,7 +120,7 @@ enum class PrimaryCompletion { Complete, Canceled, InvalidInput };
 
 struct PrimaryDecodeResult {
   std::shared_ptr<DecodeSnapshot const> snapshot;
-  std::array<PrimarySubmodeResult, 5> submodes; // A, B, C, E, I.
+  std::array<PrimarySubmodeResult, 3> submodes; // A, B, E
   std::vector<events::Decoded> frames;
   PrimaryCompletion status = PrimaryCompletion::InvalidInput;
   std::optional<std::chrono::microseconds> first_frame;

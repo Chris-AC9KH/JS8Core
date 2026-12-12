@@ -97,7 +97,7 @@ bool tests() {
             !decoder::same_transmission(previous, 1500.0f, 0.80f, payload),
         "same payload at distinct transmission coordinates must remain eligible");
 
-  for (auto mode : {SubmodeId::A, SubmodeId::B, SubmodeId::C, SubmodeId::E, SubmodeId::I}) {
+  for (auto mode : {SubmodeId::A, SubmodeId::B, SubmodeId::E}) {
     Fixture fixture{"stable", mode, {{"STRONG-TONE-", 5000.0, 1500.0, 0.5503}}, 100.0};
     std::vector<std::vector<float>> components;
     auto state = capture(fixture, components);
@@ -226,7 +226,7 @@ int benchmark(int budget_ms, bool noise_only = false, bool baseline_only = false
   std::puts("mode,scenario,seed,policy,known,incorrect,baseline_only,alternate_only,primary_equal,"
             "attempts,replayed,replaced,candidates,ldpc,skip,total_ms,alternate_us,"
             "scratch_decoder_bytes,target_projection_ratio,weak_projection_error");
-  for (auto id : {SubmodeId::A, SubmodeId::B, SubmodeId::C, SubmodeId::E, SubmodeId::I}) {
+  for (auto id : {SubmodeId::A, SubmodeId::B, SubmodeId::E}) {
     auto const mode = mode_of(id);
     for (unsigned seed = 0; seed < (noise_only ? 100u : 4u); ++seed) {
       for (std::string_view scenario : {"single", "near", "pair-10db", "pair-20db", "pair-30db", "pair-40db",

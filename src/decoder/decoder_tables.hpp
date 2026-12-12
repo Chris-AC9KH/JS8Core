@@ -185,11 +185,7 @@ using ProfileA = ModeProfile<0, 0, protocol::CostasType::Original,
                               1920, 15, 32, 100, 62, 5, 400, 64, 100>;
 using ProfileB = ModeProfile<1, 1, protocol::CostasType::Modified,
                               1200, 10, 20, 100, 144, 2, 390, 8, 10>;
-using ProfileC = ModeProfile<2, 2, protocol::CostasType::Modified,
-                              600, 6, 12, 120, 172, 1, 380, 6, 10>;
-using ProfileE = ModeProfile<4, 3, protocol::CostasType::Modified,
+using ProfileE = ModeProfile<4, 2, protocol::CostasType::Modified,
                               3840, 30, 32, 94, 32, 5, 420, 64, 100>;
-using ProfileI = ModeProfile<8, 4, protocol::CostasType::Modified,
-                              384, 4, 12, 125, 250, 1, 360, 64, 100>;
 
 }  // namespace js8core::decoder::data
