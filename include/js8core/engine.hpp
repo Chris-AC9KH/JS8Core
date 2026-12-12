@@ -214,6 +214,7 @@ struct Js880Decoded {
   float frequency_hz = 0.0f;
   float snr_db = 0.0f;
   std::vector<std::uint8_t> payload;
+  bool is_final = true;
 };
 
 using Variant = std::variant<DecodeStarted, SyncStart, SyncState, Decoded, DecodeFinished, Spectrum, Js880Decoded>;
@@ -371,6 +372,7 @@ public:
                                double audio_frequency_hz,
                                double tx_delay_s = 0.0) = 0;
   virtual void set_js8_80_frequency(double audio_frequency_hz) = 0;
+  virtual double js8_80_tx_duration_seconds() const = 0;
 };
 
 std::unique_ptr<Js8Engine> make_engine(EngineConfig const& config,

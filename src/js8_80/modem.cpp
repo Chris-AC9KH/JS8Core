@@ -18,6 +18,7 @@
 
 #include "js8core/compat/numbers.hpp"
 #include "js8core/protocol/costas.hpp"
+#include "js8core/protocol/jsc.hpp"
 #include "src/decoder/ldpc.hpp"
 
 namespace js8core::js8_80 {
@@ -147,14 +148,67 @@ void Modulator::start(std::span<const std::uint8_t> payload,
   delay_remaining_ = static_cast<std::size_t>(std::max(0.0, tx_delay_s) *
                                               static_cast<double>(kSampleRate));
 
-  // Prefix the payload with a 16-bit big-endian byte length header.
+  // Attempt lossless JSC dictionary/Huffman compression for uppercase text.
+  // If valid and smaller than raw UTF-8 + 16-bit length header, pack the
+  // bitstream directly and mark Block 0 with flag 0x04.
+  bool use_jsc = false;
   std::vector<std::uint8_t> framed;
-  framed.reserve(payload.size() + 2);
-  std::uint16_t const total_len =
-      static_cast<std::uint16_t>(std::min<std::size_t>(payload.size(), 65535));
-  framed.push_back(static_cast<std::uint8_t>((total_len >> 8) & 0xFF));
-  framed.push_back(static_cast<std::uint8_t>(total_len & 0xFF));
-  framed.insert(framed.end(), payload.begin(), payload.begin() + total_len);
+  if (!payload.empty()) {
+    std::string upper_text;
+    upper_text.reserve(payload.size());
+    bool ascii_ok = true;
+    for (std::uint8_t b : payload) {
+      if (b < 0x20 || b > 0x7E) {
+        ascii_ok = false;
+        break;
+      }
+      char c = static_cast<char>(b);
+      if (c >= 'a' && c <= 'z')
+        c = static_cast<char>(c - ('a' - 'A'));
+      upper_text.push_back(c);
+    }
+
+    if (ascii_ok) {
+      auto const pairs = protocol::jsc::compress(upper_text);
+      protocol::jsc::Codeword bits;
+      for (auto const &[cw, _] : pairs) {
+        bits.insert(bits.end(), cw.begin(), cw.end());
+      }
+      // Verify exact round-trip (note: jsc::decompress pads/truncates at
+      // codewords)
+      std::string const roundtrip = protocol::jsc::decompress(bits);
+      std::size_t const packed_bytes = (bits.size() + 7) / 8;
+      if (!bits.empty() && roundtrip == upper_text &&
+          ((bits.size() + 1 + 7) / 8) < payload.size() + 2) {
+        // Pad to a full 72-bit block boundary with one '0' stop bit followed
+        // by '1's so Demodulator can strip padding
+        constexpr std::size_t kBlockBits = kBytesPerBlock * 8;
+        std::size_t const total_bits =
+            ((bits.size() + 1 + kBlockBits - 1) / kBlockBits) * kBlockBits;
+        bits.push_back(false);
+        while (bits.size() < total_bits) {
+          bits.push_back(true);
+        }
+
+        framed.assign(total_bits / 8, 0);
+        for (std::size_t i = 0; i < bits.size(); ++i) {
+          if (bits[i]) {
+            framed[i / 8] |= static_cast<std::uint8_t>(1u << (7 - (i % 8)));
+          }
+        }
+        use_jsc = true;
+      }
+    }
+  }
+
+  if (!use_jsc) {
+    framed.reserve(payload.size() + 2);
+    std::uint16_t const total_len = static_cast<std::uint16_t>(
+        std::min<std::size_t>(payload.size(), 65535));
+    framed.push_back(static_cast<std::uint8_t>((total_len >> 8) & 0xFF));
+    framed.push_back(static_cast<std::uint8_t>(total_len & 0xFF));
+    framed.insert(framed.end(), payload.begin(), payload.begin() + total_len);
+  }
 
   std::size_t const num_blocks = std::max<std::size_t>(
       1, (framed.size() + kBytesPerBlock - 1) / kBytesPerBlock);
@@ -176,7 +230,7 @@ void Modulator::start(std::span<const std::uint8_t> payload,
     }
   };
 
-  // 1. RSID preamble centered on the 80 Hz JS8-80 passband.
+  // RSID preamble centered on the 80 Hz JS8-80 passband.
   double const channel_center_hz = base_frequency_hz + 3.5 * kToneSpacingHz;
   double const rsid_base_hz =
       channel_center_hz - kRsidCenterTone * kRsidToneSpacingHz;
@@ -185,22 +239,26 @@ void Modulator::start(std::span<const std::uint8_t> payload,
     emit_tone(rsid_base_hz + tone * kRsidToneSpacingHz, kRsidSymbolSamples);
   }
 
-  // 2. Inter-preamble silence gap.
+  // Inter-preamble silence gap.
   samples_.insert(samples_.end(), kRsidGapSamples, 0.0f);
 
-  // 3. 7-symbol Costas synchronization array.
+  // 7-symbol Costas synchronization array.
   for (int tone : kCostas7) {
     emit_tone(base_frequency_hz + tone * kToneSpacingHz, kSymbolSamples);
   }
 
-  // 4. Back-to-back LDPC data blocks (flag 0x01 = first, 0x02 = last).
+  // Back-to-back LDPC data blocks (0x01 = first, 0x02 = last, 0x04 = JSC
+  // compressed).
   for (std::size_t blk = 0; blk < num_blocks; ++blk) {
     std::size_t const offset = blk * kBytesPerBlock;
     std::size_t const len =
         std::min<std::size_t>(kBytesPerBlock, framed.size() - offset);
     std::uint8_t flags = 0;
-    if (blk == 0)
+    if (blk == 0) {
       flags |= 0x01;
+      if (use_jsc)
+        flags |= 0x04;
+    }
     if (blk + 1 == num_blocks)
       flags |= 0x02;
 
@@ -269,6 +327,7 @@ void Demodulator::set_watch_frequency(double frequency_hz) {
   peak_ratio_ = 0.0;
   assembled_payload_.clear();
   block_snrs_.clear();
+  is_compressed_ = false;
 }
 
 double Demodulator::watch_frequency() const {
@@ -284,6 +343,7 @@ void Demodulator::reset() {
   peak_ratio_ = 0.0;
   assembled_payload_.clear();
   block_snrs_.clear();
+  is_compressed_ = false;
 }
 
 std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
@@ -335,6 +395,7 @@ std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
           state_ = State::SearchingRsid;
           assembled_payload_.clear();
           block_snrs_.clear();
+          is_compressed_ = false;
           continue;
         }
         state_ = State::DecodingBlocks;
@@ -346,46 +407,92 @@ std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
           break;
 
         std::vector<std::uint8_t> block_bytes;
+        bool is_first = false;
         bool is_last = false;
+        bool block_compressed = false;
         float block_snr = -30.0f;
 
-        if (!decode_next_block(block_bytes, is_last, block_snr)) {
-          state_ = State::SearchingRsid;
-          assembled_payload_.clear();
-          block_snrs_.clear();
-          continue;
-        }
+        auto emit_current = [&](bool final_update) {
+          float const avg_snr =
+              block_snrs_.empty() ? -20.0f
+                                  : std::accumulate(block_snrs_.begin(),
+                                                    block_snrs_.end(), 0.0f) /
+                                        static_cast<float>(block_snrs_.size());
 
-        assembled_payload_.insert(assembled_payload_.end(), block_bytes.begin(),
-                                  block_bytes.end());
-        block_snrs_.push_back(block_snr);
+          DecodedBurst burst;
+          burst.frequency_hz = static_cast<float>(locked_base_hz_);
+          burst.snr_db = avg_snr;
+          burst.is_final = final_update;
 
-        if (is_last) {
-          if (assembled_payload_.size() >= 2) {
+          if (is_compressed_) {
+            if (assembled_payload_.empty())
+              return;
+            protocol::jsc::Codeword bits;
+            bits.reserve(assembled_payload_.size() * 8);
+            for (std::uint8_t byte : assembled_payload_) {
+              for (int b = 7; b >= 0; --b) {
+                bits.push_back(((byte >> b) & 1u) != 0);
+              }
+            }
+            if (final_update) {
+              for (int i = static_cast<int>(bits.size()) - 1; i >= 0; --i) {
+                if (!bits[static_cast<std::size_t>(i)]) {
+                  bits.erase(bits.begin() + i, bits.end());
+                  break;
+                }
+              }
+            }
+            std::string text = protocol::jsc::decompress(bits);
+            if (text.empty() && !final_update) {
+              // Trim up to 16 trailing partial-codeword bits to decode the
+              // completed prefix for progressive UI updates.
+              for (int trim = 1; trim <= 16 && trim < static_cast<int>(bits.size()); ++trim) {
+                protocol::jsc::Codeword prefix(bits.begin(), bits.end() - trim);
+                text = protocol::jsc::decompress(prefix);
+                if (!text.empty()) break;
+              }
+            }
+            if (text.empty() && !final_update) return;
+            burst.payload.assign(text.begin(), text.end());
+          } else {
+            if (assembled_payload_.size() < 2)
+              return;
             std::uint16_t const declared_len =
                 (static_cast<std::uint16_t>(assembled_payload_[0]) << 8) |
                 static_cast<std::uint16_t>(assembled_payload_[1]);
             std::size_t const available = assembled_payload_.size() - 2;
-            std::size_t const final_len =
+            std::size_t const current_len =
                 std::min<std::size_t>(declared_len, available);
-
-            float const avg_snr =
-                block_snrs_.empty()
-                    ? -20.0f
-                    : std::accumulate(block_snrs_.begin(), block_snrs_.end(),
-                                      0.0f) /
-                          static_cast<float>(block_snrs_.size());
-
-            DecodedBurst burst;
-            burst.frequency_hz = static_cast<float>(locked_base_hz_);
-            burst.snr_db = avg_snr;
             burst.payload.assign(assembled_payload_.begin() + 2,
-                                 assembled_payload_.begin() + 2 + final_len);
-            completed.push_back(std::move(burst));
+                                 assembled_payload_.begin() + 2 + current_len);
           }
+
+          completed.push_back(std::move(burst));
+        };
+
+        if (!decode_next_block(block_bytes, is_first, is_last, block_compressed,
+                               block_snr)) {
+          emit_current(true);
           state_ = State::SearchingRsid;
           assembled_payload_.clear();
           block_snrs_.clear();
+          is_compressed_ = false;
+          continue;
+        }
+
+        if (is_first) {
+          is_compressed_ = block_compressed;
+        }
+        assembled_payload_.insert(assembled_payload_.end(), block_bytes.begin(),
+                                  block_bytes.end());
+        block_snrs_.push_back(block_snr);
+        emit_current(is_last);
+
+        if (is_last) {
+          state_ = State::SearchingRsid;
+          assembled_payload_.clear();
+          block_snrs_.clear();
+          is_compressed_ = false;
         }
       }
     }
@@ -510,6 +617,7 @@ void Demodulator::process_rsid_window() {
   assembled_payload_.clear();
   block_snrs_.clear();
   state_ = State::SyncCostas;
+  is_compressed_ = false;
 }
 
 bool Demodulator::acquire_costas() {
@@ -632,8 +740,9 @@ float Demodulator::measure_tone_afc_error(std::size_t sym_start, int tone,
   return static_cast<float>(dphi / (kTwoPi * 0.05));
 }
 
-bool Demodulator::decode_next_block(std::vector<std::uint8_t> &out_bytes,
-                                    bool &is_last, float &block_snr) {
+bool Demodulator::decode_next_block(std::vector<std::uint8_t>& out_bytes,
+                                    bool& is_first, bool& is_last,
+                                    bool& is_compressed, float& block_snr) {
   constexpr std::size_t kBlockSamples = kLdpcDataSymbols * kSymbolSamples;
   std::array<std::array<float, kNumTones>, kLdpcDataSymbols> mag{};
 
@@ -726,7 +835,9 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t> &out_bytes,
   }
   std::uint8_t const flags =
       (payload_bits[72] << 2) | (payload_bits[73] << 1) | payload_bits[74];
+  is_first = (flags & 0x01u) != 0;
   is_last = (flags & 0x02u) != 0;
+  is_compressed = (flags & 0x04u) != 0;
 
   // Convert in-band tone SNR to standard 2500 Hz reference bandwidth.
   double const snr_in_bin = sig_power_sum / std::max(1e-9, noise_power_sum);
