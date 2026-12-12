@@ -636,11 +636,14 @@ class Js8EngineImpl final : public Js8Engine {
       total_frames_ += static_cast<int>(produced);
     }
 
-    auto bursts = js8_80_demodulator_.process(
-        std::span<const float>(rx_float_.data(), produced));
-    for (auto& burst : bursts) {
-      emit_event(events::Js880Decoded{burst.frequency_hz, burst.snr_db, std::move(burst.payload)},
-                 capture_session);
+    if (js8_80_enabled_.load(std::memory_order_acquire)) {
+      auto bursts = js8_80_demodulator_.process(
+          std::span<const float>(rx_float_.data(), produced));
+      for (auto &burst : bursts) {
+        emit_event(events::Js880Decoded{burst.frequency_hz, burst.snr_db,
+                                        std::move(burst.payload)},
+                   capture_session);
+      }
     }
 
     if (produced > 0 && js8_80_worker_.is_enabled()) {
@@ -2216,6 +2219,7 @@ class Js8EngineImpl final : public Js8Engine {
 
   std::atomic<std::int64_t> time_drift_ms_{0};
   std::atomic<int> active_submodes_{0};
+  std::atomic<bool> js8_80_enabled_{false};
   std::atomic<bool> realign_requested_{false};
   std::int64_t ring_drift_ms_ = 0;
 
