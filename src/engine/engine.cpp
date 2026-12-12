@@ -639,9 +639,10 @@ class Js8EngineImpl final : public Js8Engine {
     if (js8_80_enabled_.load(std::memory_order_acquire)) {
       auto bursts = js8_80_demodulator_.process(
           std::span<const float>(rx_float_.data(), produced));
-      for (auto &burst : bursts) {
+      for (auto& burst : bursts) {
         emit_event(events::Js880Decoded{burst.frequency_hz, burst.snr_db,
-                                        std::move(burst.payload)},
+                                        std::move(burst.payload),
+                                        burst.is_final},
                    capture_session);
       }
     }
@@ -926,6 +927,11 @@ class Js8EngineImpl final : public Js8Engine {
   
   void set_js8_80_frequency(double audio_frequency_hz) override {
     js8_80_worker_.set_frequency(audio_frequency_hz);
+  }
+  
+  double js8_80_tx_duration_seconds() const override {
+    std::lock_guard<std::mutex> lock(tx_mutex_);
+    return js8_80_modulator_.duration_seconds();
   }
   
   double js8_80_tx_duration_seconds() const override {

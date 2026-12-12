@@ -32,6 +32,7 @@ struct DecodedBurst {
   float frequency_hz = 0.0f;
   float snr_db = 0.0f;
   std::vector<std::uint8_t> payload;
+  bool is_final = true;
 };
 
 // Generates continuous-phase 12 kHz audio samples for an asynchronous JS8 80 burst:
@@ -46,6 +47,10 @@ class Modulator {
   bool is_idle() const { return idle_.load(std::memory_order_acquire); }
   bool is_active() const { return !idle_.load(std::memory_order_acquire) && delay_remaining_ == 0; }
   float next_sample();
+    
+  double duration_seconds() const noexcept {
+    return static_cast<double>(samples_.size()) / static_cast<double>(kSampleRate);
+  }
 
  private:
   std::vector<float> samples_;
@@ -73,7 +78,8 @@ class Demodulator {
 
   void process_rsid_window();
   bool acquire_costas();
-  bool decode_next_block(std::vector<std::uint8_t>& out_bytes, bool& is_last, float& block_snr);
+  bool decode_next_block(std::vector<std::uint8_t>& out_bytes, bool& is_first,
+                         bool& is_last, bool& is_compressed, float& block_snr);
   float measure_tone_afc_error(std::size_t sym_start, int tone, double center_hz) const;
 
   mutable std::mutex mutex_;
@@ -88,6 +94,7 @@ class Demodulator {
   int peak_lag_ = 0;
   std::vector<std::uint8_t> assembled_payload_;
   std::vector<float> block_snrs_;
+  bool is_compressed_ = false;
 };
 
 }  // namespace js8core::js8_80
