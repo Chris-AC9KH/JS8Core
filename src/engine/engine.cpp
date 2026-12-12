@@ -265,7 +265,7 @@ class Js8EngineImpl final : public Js8Engine {
     align_ring(aligned_now());
 
     if (config_.submodes == 0) config_.submodes = default_submode_mask();
-    active_submodes_.store(config_.submodes);
+    set_submodes(config_.submodes);
 
     build_slot_plans();
     start_decode_thread();
@@ -623,12 +623,15 @@ class Js8EngineImpl final : public Js8Engine {
       ring_.params.kin = static_cast<int>((cursor + produced) % size);
       total_frames_ += static_cast<int>(produced);
     }
-    
-    auto bursts = js8_80_demodulator_.process(
-        std::span<const float>(rx_float_.data(), produced));
-    for (auto& burst : bursts) {
-      emit_event(events::Js880Decoded{burst.frequency_hz, burst.snr_db, std::move(burst.payload)},
-                 capture_session);
+
+    if (js8_80_enabled_.load(std::memory_order_acquire)) {
+      auto bursts = js8_80_demodulator_.process(
+          std::span<const float>(rx_float_.data(), produced));
+      for (auto &burst : bursts) {
+        emit_event(events::Js880Decoded{burst.frequency_hz, burst.snr_db,
+                                        std::move(burst.payload)},
+                   capture_session);
+      }
     }
 
     if (callbacks_.on_event && frames > 0) {
@@ -842,11 +845,22 @@ class Js8EngineImpl final : public Js8Engine {
   }
 
   void set_submodes(int submodes) override {
-      constexpr int known =
-          (1 << static_cast<int>(SubmodeId::A)) |
-          (1 << static_cast<int>(SubmodeId::B)) |
-          (1 << static_cast<int>(SubmodeId::E));
-    active_submodes_.store(submodes & known);
+    constexpr int known = (1 << static_cast<int>(SubmodeId::A)) |
+                          (1 << static_cast<int>(SubmodeId::B)) |
+                          (1 << static_cast<int>(SubmodeId::E));
+    bool const enable_80 = (submodes & protocol::kSubmodeMaskJs880) != 0;
+    if (enable_80) {
+      active_submodes_.store(0, std::memory_order_release);
+      js8_80_enabled_.store(true, std::memory_order_release);
+    } else {
+      bool const was_enabled =
+          js8_80_enabled_.exchange(false, std::memory_order_acq_rel);
+      active_submodes_.store(submodes & known, std::memory_order_release);
+      if (was_enabled) {
+        std::lock_guard<std::mutex> lock(capture_mutex_);
+        js8_80_demodulator_.reset();
+      }
+    }
   }
 
   void set_sync_stats(bool enabled) override { sync_stats_.store(enabled); }
@@ -2185,6 +2199,7 @@ class Js8EngineImpl final : public Js8Engine {
 
   std::atomic<std::int64_t> time_drift_ms_{0};
   std::atomic<int> active_submodes_{0};
+  std::atomic<bool> js8_80_enabled_{false};
   std::atomic<bool> realign_requested_{false};
   std::int64_t ring_drift_ms_ = 0;
 
