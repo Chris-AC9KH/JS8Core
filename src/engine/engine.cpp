@@ -636,6 +636,13 @@ class Js8EngineImpl final : public Js8Engine {
       total_frames_ += static_cast<int>(produced);
     }
 
+    auto bursts = js8_80_demodulator_.process(
+        std::span<const float>(rx_float_.data(), produced));
+    for (auto& burst : bursts) {
+      emit_event(events::Js880Decoded{burst.frequency_hz, burst.snr_db, std::move(burst.payload)},
+                 capture_session);
+    }
+
     if (produced > 0 && js8_80_worker_.is_enabled()) {
       if (!js8_80_worker_.submit_samples({rx_float_.data(), produced}, capture_session)) {
         log_info("JS8 80 demodulator backlog overflow; resyncing",
