@@ -34,6 +34,8 @@
 #include "js8core/protocol/submode.hpp"
 #include "js8core/protocol/varicode.hpp"
 #include "js8core/tx/modulator.hpp"
+// JS8 80 modem
+#include "js8core/js8_80/modem.hpp"
 
 #include "clock_math.hpp"
 
@@ -621,6 +623,13 @@ class Js8EngineImpl final : public Js8Engine {
       ring_.params.kin = static_cast<int>((cursor + produced) % size);
       total_frames_ += static_cast<int>(produced);
     }
+    
+    auto bursts = js8_80_demodulator_.process(
+        std::span<const float>(rx_float_.data(), produced));
+    for (auto& burst : bursts) {
+      emit_event(events::Js880Decoded{burst.frequency_hz, burst.snr_db, std::move(burst.payload)},
+                 capture_session);
+    }
 
     if (callbacks_.on_event && frames > 0) {
       auto const now = std::chrono::steady_clock::now();
@@ -801,6 +810,8 @@ class Js8EngineImpl final : public Js8Engine {
     {
       std::lock_guard<std::mutex> lock(tx_mutex_);
       tx_modulator_.stop();
+      js8_80_modulator_.stop();
+      tx_js8_80_ = false;
       tx_resampler_.reset();
     }
     if (deps_.rig) request_ptt(false);
@@ -855,6 +866,38 @@ class Js8EngineImpl final : public Js8Engine {
                     static_cast<long long>(drift_ms));
       log_info(message);
     }
+  }
+
+  // JS8 80 modem
+  bool transmit_js8_80(std::span<const std::uint8_t> payload,
+                       double audio_frequency_hz,
+                       double tx_delay_s) override {
+    std::lock_guard<std::recursive_mutex> guard(tx_lifecycle_mutex_);
+    if (tx_output_stopping_ || tx_shutdown_pending_.load() || !tx_permitted() || payload.empty()) {
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> lock(tx_mutex_);
+      tx_queue_.clear();
+      tx_current_.reset();
+      tx_settings_.audio_frequency_hz = audio_frequency_hz;
+      tx_settings_.tx_delay_s = tx_delay_s;
+      tx_settings_.tuning = false;
+      tx_js8_80_ = true;
+      reset_tx_playback_locked(true);
+      tx_modulator_.stop();
+      tx_resampler_.reset();
+      js8_80_modulator_.start(payload, audio_frequency_hz, tx_delay_s);
+    }
+    if (!start_tx_output()) {
+      stop_transmit();
+      return false;
+    }
+      return true;
+    }
+  
+  void set_js8_80_frequency(double audio_frequency_hz) override {
+    js8_80_demodulator_.set_watch_frequency(audio_frequency_hz);
   }
 
   std::int64_t time_drift_ms() const override { return time_drift_ms_.load(); }
@@ -1315,6 +1358,16 @@ class Js8EngineImpl final : public Js8Engine {
                               std::size_t output_frame,
                               std::optional<std::size_t>& final_source_frame,
                               std::string_view& error) {
+    if (tx_js8_80_) {
+      if (!tx_ready_.load()) return 0.0f;
+      float const sample = js8_80_modulator_.next_sample();
+      if (js8_80_modulator_.is_idle()) {
+        tx_js8_80_ = false;
+        tx_draining_ = true;
+        final_source_frame = output_frame;
+      }
+      return sample;
+    }
     if (!tx_active_.load() || tx_draining_) return 0.0f;
     if (tx_settings_.tuning)
       return tx_ready_.load() ? tx_modulator_.next_sample() : 0.0f;
@@ -2175,6 +2228,9 @@ class Js8EngineImpl final : public Js8Engine {
   std::optional<TxFrame> tx_current_;
   TxSettings tx_settings_{};
   tx::Modulator tx_modulator_;
+  js8_80::Modulator js8_80_modulator_;
+  js8_80::Demodulator js8_80_demodulator_;
+  bool tx_js8_80_ = false;
   dsp::Resampler tx_resampler_;
   std::vector<float> tx_float_;
   int tx_log_counter_ = 0;
