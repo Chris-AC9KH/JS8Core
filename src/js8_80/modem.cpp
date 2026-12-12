@@ -25,58 +25,62 @@ namespace {
 
 constexpr double kTwoPi = 2.0 * js8core::compat::numbers::pi;
 
-// Standard RSID parameters (Patrick Lindecker F6CTE specification):
-// 15 symbols, 1024/11025 s per symbol (~1114.5 samples @ 12 kHz), 10.7666 Hz spacing.
+// Standard RSID parameters (F6CTE / fldigi specification):
+// 15 symbols, 1024/11025 s per symbol (~1115 samples @ 12 kHz), 10.7666 Hz
+// tone spacing across 16 MFSK tones (0..15) with tone 7 at channel center.
 constexpr int kRsidSymbols = 15;
 constexpr double kRsidToneSpacingHz = 11025.0 / 1024.0;
 constexpr int kRsidSymbolSamples = 1115;
 constexpr int kRsidTotalSamples = kRsidSymbols * kRsidSymbolSamples;
-constexpr int kRsidNumTones = 15;
+constexpr int kRsidNumTones = 16;
+constexpr int kRsidCenterTone = 7;
+// 5-symbol silence gap between RSID and Costas sync (matches fldigi spacing).
+constexpr int kRsidGapSamples = 5 * kRsidSymbolSamples;
+constexpr int kMinRsidHits = 8;
 
-// Modified JS8 Costas array (7 symbols)
+// Modified JS8 Costas sync array (7 symbols).
 constexpr std::array<int, 7> kCostas7 = {4, 2, 5, 6, 1, 3, 0};
 
-// LDPC block geometry matching JS8Core (174 coded bits = 58 8-FSK symbols, 87 payload bits)
+// JS8 (174, 87) LDPC block geometry: 87 payload bits -> 174 coded bits
+// mapped to 58 8-FSK symbols (3 bits per symbol), carrying 9 data bytes.
 constexpr int kLdpcPayloadBits = 87;
 constexpr int kLdpcCodeBits = 174;
 constexpr int kLdpcDataSymbols = 58;
 constexpr int kBytesPerBlock = 9;
 
+// Generates the 15-symbol RSID tone sequence over GF(16) (x^4 + x^3 + 1).
 std::array<int, kRsidSymbols> encode_rsid(std::uint16_t code) {
-  static constexpr std::array<int, 16> kGfExp = {
-      1, 2, 4, 8, 3, 6, 12, 11, 5, 10, 7, 14, 15, 13, 9, 1};
-  static constexpr std::array<int, 16> kGfLog = {
-      -1, 0, 1, 4, 2, 8, 5, 10, 3, 14, 9, 7, 6, 13, 11, 12};
-
-  auto gf_mul = [&](int a, int b) -> int {
-    if (a == 0 || b == 0) return 0;
-    return kGfExp[(kGfLog[a] + kGfLog[b]) % 15];
+  auto gf_mul = [](int x, int y) -> int {
+    int product = 0;
+    for (; y != 0; y >>= 1) {
+      if (y & 1)
+        product ^= x;
+      x <<= 1;
+      if (x & 0x10)
+        x ^= 0x19;
+    }
+    return product;
   };
-
-  static constexpr std::array<int, 12> kGenPoly = {
-      1, 12, 8, 13, 13, 8, 9, 11, 12, 5, 7, 4};
+  constexpr std::array<int, 12> kFactors = {2, 4,  8, 9,  11, 15,
+                                            7, 14, 5, 10, 13, 3};
 
   std::array<int, kRsidSymbols> tones{};
   tones[0] = (code >> 8) & 0x0F;
   tones[1] = (code >> 4) & 0x0F;
   tones[2] = code & 0x0F;
-
-  std::array<int, 12> rem{};
-  for (int i = 0; i < 3; ++i) {
-    int const feedback = tones[i] ^ rem[0];
-    for (int j = 0; j < 11; ++j) {
-      rem[j] = rem[j + 1] ^ gf_mul(feedback, kGenPoly[j]);
+  for (int factor : kFactors) {
+    for (int j = kRsidSymbols - 1; j > 0; --j) {
+      tones[j] = tones[j - 1] ^ gf_mul(tones[j], factor);
     }
-    rem[11] = gf_mul(feedback, kGenPoly[11]);
-  }
-  for (int i = 0; i < 12; ++i) {
-    tones[3 + i] = rem[i];
+    tones[0] = gf_mul(tones[0], factor);
   }
   return tones;
 }
 
-std::array<int, kLdpcDataSymbols> encode_ldpc_block(
-    std::span<const std::uint8_t> chunk, std::uint8_t flags) {
+// Packs up to 9 payload bytes + 3 flag bits + 12-bit CRC into an 87-bit frame,
+// encodes with the (174, 87) LDPC generator, and maps to 58 8-FSK symbols.
+std::array<int, kLdpcDataSymbols>
+encode_ldpc_block(std::span<const std::uint8_t> chunk, std::uint8_t flags) {
   std::array<std::uint8_t, 11> bytes{};
   std::size_t const copy_len =
       std::min<std::size_t>(chunk.size(), kBytesPerBlock);
@@ -105,25 +109,33 @@ std::array<int, kLdpcDataSymbols> encode_ldpc_block(
 
   std::array<int, kLdpcDataSymbols> tones{};
   for (int sym = 0; sym < kLdpcDataSymbols; ++sym) {
-    tones[sym] = (codeword[3 * sym] << 2) |
-                 (codeword[3 * sym + 1] << 1) |
-                  codeword[3 * sym + 2];
+    tones[sym] = (codeword[3 * sym] << 2) | (codeword[3 * sym + 1] << 1) |
+                 codeword[3 * sym + 2];
   }
   return tones;
 }
 
-std::complex<double> correlate_tone(std::span<const float> samples, double freq_hz) {
+// Single-bin DFT correlation at `freq_hz` using a rotating complex phasor.
+std::complex<double> correlate_tone(std::span<const float> samples,
+                                    double freq_hz) {
   double const dphi = -kTwoPi * freq_hz / static_cast<double>(kSampleRate);
-  std::complex<double> acc{0.0, 0.0};
-  double phi = 0.0;
-  for (float s : samples) {
-    acc += std::complex<double>(s * std::cos(phi), s * std::sin(phi));
-    phi += dphi;
+  double const step_re = std::cos(dphi);
+  double const step_im = std::sin(dphi);
+  double re = 1.0;
+  double im = 0.0;
+  double acc_re = 0.0;
+  double acc_im = 0.0;
+  for (float x : samples) {
+    acc_re += x * re;
+    acc_im += x * im;
+    double const next_re = re * step_re - im * step_im;
+    im = re * step_im + im * step_re;
+    re = next_re;
   }
-  return acc;
+  return {acc_re, acc_im};
 }
 
-}  // namespace
+} // namespace
 // ---------------------------------------------------------------------------
 // Modulator
 // ---------------------------------------------------------------------------
@@ -132,13 +144,14 @@ void Modulator::start(std::span<const std::uint8_t> payload,
                       double base_frequency_hz, double tx_delay_s) {
   samples_.clear();
   cursor_ = 0;
-  delay_remaining_ = static_cast<std::size_t>(
-      std::max(0.0, tx_delay_s) * static_cast<double>(kSampleRate));
+  delay_remaining_ = static_cast<std::size_t>(std::max(0.0, tx_delay_s) *
+                                              static_cast<double>(kSampleRate));
 
+  // Prefix the payload with a 16-bit big-endian byte length header.
   std::vector<std::uint8_t> framed;
   framed.reserve(payload.size() + 2);
-  std::uint16_t const total_len = static_cast<std::uint16_t>(
-      std::min<std::size_t>(payload.size(), 65535));
+  std::uint16_t const total_len =
+      static_cast<std::uint16_t>(std::min<std::size_t>(payload.size(), 65535));
   framed.push_back(static_cast<std::uint8_t>((total_len >> 8) & 0xFF));
   framed.push_back(static_cast<std::uint8_t>(total_len & 0xFF));
   framed.insert(framed.end(), payload.begin(), payload.begin() + total_len);
@@ -148,37 +161,48 @@ void Modulator::start(std::span<const std::uint8_t> payload,
 
   std::size_t const total_symbols =
       kCostas7.size() + num_blocks * kLdpcDataSymbols;
-  samples_.reserve(kRsidTotalSamples + total_symbols * kSymbolSamples + 120);
+  samples_.reserve(kRsidTotalSamples + kRsidGapSamples +
+                   total_symbols * kSymbolSamples + 120);
 
+  // Continuous-phase FSK tone generator.
   double phi = 0.0;
   auto emit_tone = [&](double freq_hz, int count) {
     double const dphi = kTwoPi * freq_hz / static_cast<double>(kSampleRate);
     for (int i = 0; i < count; ++i) {
       samples_.push_back(static_cast<float>(0.8 * std::sin(phi)));
       phi += dphi;
-      if (phi > kTwoPi) phi -= kTwoPi;
+      if (phi > kTwoPi)
+        phi -= kTwoPi;
     }
   };
 
+  // 1. RSID preamble centered on the 80 Hz JS8-80 passband.
   double const channel_center_hz = base_frequency_hz + 3.5 * kToneSpacingHz;
   double const rsid_base_hz =
-      channel_center_hz - 0.5 * (kRsidNumTones - 1) * kRsidToneSpacingHz;
+      channel_center_hz - kRsidCenterTone * kRsidToneSpacingHz;
   auto const rsid_tones = encode_rsid(kExperimentalRsidCode);
   for (int tone : rsid_tones) {
     emit_tone(rsid_base_hz + tone * kRsidToneSpacingHz, kRsidSymbolSamples);
   }
 
+  // 2. Inter-preamble silence gap.
+  samples_.insert(samples_.end(), kRsidGapSamples, 0.0f);
+
+  // 3. 7-symbol Costas synchronization array.
   for (int tone : kCostas7) {
     emit_tone(base_frequency_hz + tone * kToneSpacingHz, kSymbolSamples);
   }
 
+  // 4. Back-to-back LDPC data blocks (flag 0x01 = first, 0x02 = last).
   for (std::size_t blk = 0; blk < num_blocks; ++blk) {
     std::size_t const offset = blk * kBytesPerBlock;
     std::size_t const len =
         std::min<std::size_t>(kBytesPerBlock, framed.size() - offset);
     std::uint8_t flags = 0;
-    if (blk == 0) flags |= 0x01;
-    if (blk + 1 == num_blocks) flags |= 0x02;
+    if (blk == 0)
+      flags |= 0x01;
+    if (blk + 1 == num_blocks)
+      flags |= 0x02;
 
     auto const block_tones = encode_ldpc_block(
         std::span<const std::uint8_t>(framed.data() + offset, len), flags);
@@ -187,11 +211,12 @@ void Modulator::start(std::span<const std::uint8_t> payload,
     }
   }
 
+  // Apply 5 ms (60-sample) raised-cosine edge ramps to suppress key clicks.
   constexpr std::size_t kRampSamples = 60;
   if (samples_.size() > 2 * kRampSamples) {
     for (std::size_t i = 0; i < kRampSamples; ++i) {
-      float const w =
-          0.5f * (1.0f - std::cos(static_cast<float>(kTwoPi * 0.5 * i / kRampSamples)));
+      float const w = 0.5f * (1.0f - std::cos(static_cast<float>(
+                                         kTwoPi * 0.5 * i / kRampSamples)));
       samples_[i] *= w;
       samples_[samples_.size() - 1 - i] *= w;
     }
@@ -208,7 +233,8 @@ void Modulator::stop() {
 }
 
 float Modulator::next_sample() {
-  if (idle_.load(std::memory_order_acquire)) return 0.0f;
+  if (idle_.load(std::memory_order_acquire))
+    return 0.0f;
   if (delay_remaining_ > 0) {
     --delay_remaining_;
     return 0.0f;
@@ -224,11 +250,25 @@ float Modulator::next_sample() {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// Demodulator
+// ---------------------------------------------------------------------------
+
 Demodulator::Demodulator() = default;
 
 void Demodulator::set_watch_frequency(double frequency_hz) {
   std::lock_guard<std::mutex> lock(mutex_);
-  watch_hz_ = std::clamp(frequency_hz, 200.0, 4500.0);
+  double const hz = std::clamp(frequency_hz, 200.0, 4500.0);
+  if (hz == watch_hz_)
+    return;
+  watch_hz_ = hz;
+  // Discard any partial burst acquired on the previous audio offset.
+  state_ = State::SearchingRsid;
+  buffer_.clear();
+  samples_since_rsid_check_ = 0;
+  peak_ratio_ = 0.0;
+  assembled_payload_.clear();
+  block_snrs_.clear();
 }
 
 double Demodulator::watch_frequency() const {
@@ -241,6 +281,7 @@ void Demodulator::reset() {
   state_ = State::SearchingRsid;
   buffer_.clear();
   samples_since_rsid_check_ = 0;
+  peak_ratio_ = 0.0;
   assembled_payload_.clear();
   block_snrs_.clear();
 }
@@ -249,122 +290,164 @@ std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<DecodedBurst> completed;
 
-  buffer_.insert(buffer_.end(), samples.begin(), samples.end());
-  samples_since_rsid_check_ += samples.size();
-
-  constexpr std::size_t kMaxIdleBuffer = kRsidTotalSamples + 4 * kSymbolSamples;
-  if (state_ == State::SearchingRsid && buffer_.size() > kMaxIdleBuffer) {
-    std::size_t const drop = buffer_.size() - kMaxIdleBuffer;
-    buffer_.erase(buffer_.begin(),
-                  buffer_.begin() + static_cast<std::ptrdiff_t>(drop));
-  }
-
-  for (;;) {
+  // Slice incoming audio into exact 3000-sample (0.25 s) steps while searching
+  // so RSID peak-hold lag tracking stays independent of host buffer sizing.
+  std::size_t pos = 0;
+  while (pos < samples.size()) {
+    std::size_t n = samples.size() - pos;
     if (state_ == State::SearchingRsid) {
-      if (buffer_.size() < kRsidTotalSamples || samples_since_rsid_check_ < 3000) {
-        break;
-      }
-      samples_since_rsid_check_ = 0;
-      process_rsid_window();
-      if (state_ == State::SearchingRsid) break;
+      std::size_t const since =
+          static_cast<std::size_t>(samples_since_rsid_check_);
+      n = std::min<std::size_t>(n, since < 3000 ? 3000 - since : 3000);
+    }
+    auto const slice = samples.subspan(pos, n);
+    pos += n;
+    buffer_.insert(buffer_.end(), slice.begin(), slice.end());
+    samples_since_rsid_check_ += n;
+
+    constexpr std::size_t kMaxIdleBuffer =
+        kRsidTotalSamples + 6 * kSymbolSamples;
+    if (state_ == State::SearchingRsid && buffer_.size() > kMaxIdleBuffer) {
+      std::size_t const drop = buffer_.size() - kMaxIdleBuffer;
+      buffer_.erase(buffer_.begin(),
+                    buffer_.begin() + static_cast<std::ptrdiff_t>(drop));
     }
 
-    if (state_ == State::SyncCostas) {
-      constexpr std::size_t kCostasSamples = kCostas7.size() * kSymbolSamples;
-      if (buffer_.size() < kCostasSamples + kSymbolSamples) break;
-      if (!acquire_costas()) {
-        state_ = State::SearchingRsid;
-        assembled_payload_.clear();
-        block_snrs_.clear();
-        continue;
-      }
-      state_ = State::DecodingBlocks;
-    }
-
-    if (state_ == State::DecodingBlocks) {
-      constexpr std::size_t kBlockSamples = kLdpcDataSymbols * kSymbolSamples;
-      if (buffer_.size() < kBlockSamples) break;
-
-      std::vector<std::uint8_t> block_bytes;
-      bool is_last = false;
-      float block_snr = -30.0f;
-
-      if (!decode_next_block(block_bytes, is_last, block_snr)) {
-        state_ = State::SearchingRsid;
-        assembled_payload_.clear();
-        block_snrs_.clear();
-        continue;
-      }
-
-      assembled_payload_.insert(assembled_payload_.end(),
-                                block_bytes.begin(), block_bytes.end());
-      block_snrs_.push_back(block_snr);
-
-      if (is_last) {
-        if (assembled_payload_.size() >= 2) {
-          std::uint16_t const declared_len =
-              (static_cast<std::uint16_t>(assembled_payload_[0]) << 8) |
-               static_cast<std::uint16_t>(assembled_payload_[1]);
-          std::size_t const available = assembled_payload_.size() - 2;
-          std::size_t const final_len = std::min<std::size_t>(declared_len, available);
-
-          float const avg_snr =
-              block_snrs_.empty()
-                  ? -20.0f
-                  : std::accumulate(block_snrs_.begin(), block_snrs_.end(), 0.0f) /
-                        static_cast<float>(block_snrs_.size());
-
-          DecodedBurst burst;
-          burst.frequency_hz = static_cast<float>(locked_base_hz_);
-          burst.snr_db = avg_snr;
-          burst.payload.assign(assembled_payload_.begin() + 2,
-                               assembled_payload_.begin() + 2 + final_len);
-          completed.push_back(std::move(burst));
+    for (;;) {
+      if (state_ == State::SearchingRsid) {
+        if (buffer_.size() < kRsidTotalSamples ||
+            samples_since_rsid_check_ < 3000) {
+          break;
         }
-        state_ = State::SearchingRsid;
-        assembled_payload_.clear();
-        block_snrs_.clear();
+        samples_since_rsid_check_ = 0;
+        process_rsid_window();
+        if (state_ == State::SearchingRsid)
+          break;
+      }
+
+      if (state_ == State::SyncCostas) {
+        constexpr std::size_t kCostasSamples = kCostas7.size() * kSymbolSamples;
+        constexpr std::size_t kSearchMargin = 4800;
+        if (buffer_.size() < kRsidGapSamples + kCostasSamples + kSearchMargin) {
+          break;
+        }
+        if (!acquire_costas()) {
+          state_ = State::SearchingRsid;
+          assembled_payload_.clear();
+          block_snrs_.clear();
+          continue;
+        }
+        state_ = State::DecodingBlocks;
+      }
+
+      if (state_ == State::DecodingBlocks) {
+        constexpr std::size_t kBlockSamples = kLdpcDataSymbols * kSymbolSamples;
+        if (buffer_.size() < kBlockSamples)
+          break;
+
+        std::vector<std::uint8_t> block_bytes;
+        bool is_last = false;
+        float block_snr = -30.0f;
+
+        if (!decode_next_block(block_bytes, is_last, block_snr)) {
+          state_ = State::SearchingRsid;
+          assembled_payload_.clear();
+          block_snrs_.clear();
+          continue;
+        }
+
+        assembled_payload_.insert(assembled_payload_.end(), block_bytes.begin(),
+                                  block_bytes.end());
+        block_snrs_.push_back(block_snr);
+
+        if (is_last) {
+          if (assembled_payload_.size() >= 2) {
+            std::uint16_t const declared_len =
+                (static_cast<std::uint16_t>(assembled_payload_[0]) << 8) |
+                static_cast<std::uint16_t>(assembled_payload_[1]);
+            std::size_t const available = assembled_payload_.size() - 2;
+            std::size_t const final_len =
+                std::min<std::size_t>(declared_len, available);
+
+            float const avg_snr =
+                block_snrs_.empty()
+                    ? -20.0f
+                    : std::accumulate(block_snrs_.begin(), block_snrs_.end(),
+                                      0.0f) /
+                          static_cast<float>(block_snrs_.size());
+
+            DecodedBurst burst;
+            burst.frequency_hz = static_cast<float>(locked_base_hz_);
+            burst.snr_db = avg_snr;
+            burst.payload.assign(assembled_payload_.begin() + 2,
+                                 assembled_payload_.begin() + 2 + final_len);
+            completed.push_back(std::move(burst));
+          }
+          state_ = State::SearchingRsid;
+          assembled_payload_.clear();
+          block_snrs_.clear();
+        }
       }
     }
   }
   return completed;
 }
+
 void Demodulator::process_rsid_window() {
   static auto const kExpectedRsid = encode_rsid(kExperimentalRsidCode);
-  std::vector<float> win(buffer_.end() - kRsidTotalSamples, buffer_.end());
+  std::vector<float> win(buffer_.begin(), buffer_.end());
   double const nominal_center = watch_hz_ + 3.5 * kToneSpacingHz;
 
   double best_ratio = 0.0;
   double best_center_hz = nominal_center;
   int best_lag = 0;
 
+  // Scan +/- 27 Hz around the watched passband center across recent lags.
   constexpr double kStepHz = kRsidToneSpacingHz * 0.5;
   for (int f_step = -5; f_step <= 5; ++f_step) {
     double const test_center = nominal_center + f_step * kStepHz;
-    double const rsid_base =
-        test_center - 0.5 * (kRsidNumTones - 1) * kRsidToneSpacingHz;
+    double const rsid_base = test_center - kRsidCenterTone * kRsidToneSpacingHz;
 
-    for (int lag = -1500; lag <= 0; lag += 250) {
-      std::size_t const start_idx = static_cast<std::size_t>(
-          std::max<int>(0, static_cast<int>(win.size()) - kRsidTotalSamples + lag));
-      if (start_idx + kRsidTotalSamples > win.size()) continue;
+    for (int lag = -3600; lag <= 0; lag += 200) {
+      int const start_i =
+          static_cast<int>(win.size()) - kRsidTotalSamples + lag;
+      if (start_i < 0 ||
+          start_i + kRsidTotalSamples > static_cast<int>(win.size())) {
+        continue;
+      }
 
       double sig_energy = 0.0;
       double total_energy = 0.0;
+      int hits = 0;
       for (int sym = 0; sym < kRsidSymbols; ++sym) {
-        std::span<const float> sym_span(
-            win.data() + start_idx + sym * kRsidSymbolSamples, kRsidSymbolSamples);
+        std::span<const float> sym_span(win.data() + start_i +
+                                            sym * kRsidSymbolSamples,
+                                        kRsidSymbolSamples);
+        int strongest = 0;
+        double strongest_e = -1.0;
         for (int t = 0; t < kRsidNumTones; ++t) {
           double const e = std::norm(
               correlate_tone(sym_span, rsid_base + t * kRsidToneSpacingHz));
           total_energy += e;
-          if (t == kExpectedRsid[sym]) sig_energy += e;
+          if (t == kExpectedRsid[sym])
+            sig_energy += e;
+          if (e > strongest_e) {
+            strongest_e = e;
+            strongest = t;
+          }
         }
+        if (strongest == kExpectedRsid[sym])
+          ++hits;
       }
 
-      double const noise_avg = std::max(1e-12, (total_energy - sig_energy) / 14.0);
-      double const ratio = (sig_energy / 15.0) / noise_avg;
-      if (ratio > best_ratio) {
+      double const noise_avg =
+          std::max(1e-12, (total_energy - sig_energy) /
+                              (kRsidSymbols * (kRsidNumTones - 1.0)));
+      double const ratio = (sig_energy / kRsidSymbols) / noise_avg;
+
+      // Require both strong per-bin energy ratio and majority symbol hits
+      // to reject partial-preamble triggers while RSID is still arriving.
+      if (hits >= kMinRsidHits && ratio > best_ratio) {
         best_ratio = ratio;
         best_center_hz = test_center;
         best_lag = lag;
@@ -372,22 +455,42 @@ void Demodulator::process_rsid_window() {
     }
   }
 
-  if (best_ratio < 5.5) return;
+  // Peak-hold trigger: hold while RSID energy climbs, then trigger on the
+  // slice immediately after the true correlation peak passes.
+  if (best_ratio >= 15.0 && best_ratio >= peak_ratio_) {
+    peak_ratio_ = best_ratio;
+    peak_center_hz_ = best_center_hz;
+    peak_lag_ = best_lag;
+    return;
+  }
 
+  if (peak_ratio_ >= 15.0) {
+    best_ratio = peak_ratio_;
+    best_center_hz = peak_center_hz_;
+    best_lag = peak_lag_ - 3000;
+    peak_ratio_ = 0.0;
+  } else {
+    peak_ratio_ = 0.0;
+    return;
+  }
+
+  // Refine RSID end timing in 40-sample steps around the coarse peak.
   double const rsid_base =
-      best_center_hz - 0.5 * (kRsidNumTones - 1) * kRsidToneSpacingHz;
+      best_center_hz - kRsidCenterTone * kRsidToneSpacingHz;
   int refined_lag = best_lag;
   double best_sig_energy = 0.0;
-  for (int lag = best_lag - 250; lag <= best_lag + 250; lag += 50) {
+  for (int lag = best_lag - 200; lag <= best_lag + 200; lag += 40) {
     int const idx = static_cast<int>(win.size()) - kRsidTotalSamples + lag;
-    if (idx < 0 || idx + kRsidTotalSamples > static_cast<int>(win.size())) continue;
+    if (idx < 0 || idx + kRsidTotalSamples > static_cast<int>(win.size())) {
+      continue;
+    }
 
     double sig_energy = 0.0;
     for (int sym = 0; sym < kRsidSymbols; ++sym) {
       std::span<const float> sym_span(
           win.data() + idx + sym * kRsidSymbolSamples, kRsidSymbolSamples);
-      sig_energy += std::norm(
-          correlate_tone(sym_span, rsid_base + kExpectedRsid[sym] * kRsidToneSpacingHz));
+      sig_energy += std::norm(correlate_tone(
+          sym_span, rsid_base + kExpectedRsid[sym] * kRsidToneSpacingHz));
     }
     if (sig_energy > best_sig_energy) {
       best_sig_energy = sig_energy;
@@ -395,10 +498,13 @@ void Demodulator::process_rsid_window() {
     }
   }
 
-  std::size_t const rsid_end = static_cast<std::size_t>(
-      std::max<int>(0, static_cast<int>(buffer_.size()) + refined_lag));
+  // Trim buffer to 600 samples before the estimated RSID end so the silence
+  // gap + Costas array sit cleanly inside acquire_costas()'s search window.
+  int const rsid_end_in_buf = static_cast<int>(buffer_.size()) + refined_lag;
+  std::size_t const erase_count = static_cast<std::size_t>(
+      std::clamp(rsid_end_in_buf - 600, 0, static_cast<int>(buffer_.size())));
   buffer_.erase(buffer_.begin(),
-                buffer_.begin() + static_cast<std::ptrdiff_t>(rsid_end));
+                buffer_.begin() + static_cast<std::ptrdiff_t>(erase_count));
 
   locked_base_hz_ = best_center_hz - 3.5 * kToneSpacingHz;
   assembled_payload_.clear();
@@ -408,20 +514,24 @@ void Demodulator::process_rsid_window() {
 
 bool Demodulator::acquire_costas() {
   constexpr std::size_t kCostasSamples = kCostas7.size() * kSymbolSamples;
-  std::vector<float> chunk(buffer_.begin(),
-                           buffer_.begin() + kCostasSamples + kSymbolSamples);
+  constexpr std::size_t kSearchMargin = 4800;
+  if (buffer_.size() < kRsidGapSamples + kCostasSamples + kSearchMargin) {
+    return false;
+  }
+
+  // Skip the inter-preamble silence gap and extract the Costas search region.
+  std::vector<float> chunk(buffer_.begin() + kRsidGapSamples,
+                           buffer_.begin() + kRsidGapSamples + kCostasSamples +
+                               kSearchMargin);
 
   double best_score = 0.0;
   double best_hz = locked_base_hz_;
   int best_offset = 0;
 
-  for (int df = -8; df <= 8; ++df) {
+  // Coarse search: +/- 25 Hz in 1 Hz steps, 0..4800 samples in 60-sample steps.
+  for (int df = -25; df <= 25; ++df) {
     double const test_base = locked_base_hz_ + df * 1.0;
-    for (int dt = -200; dt <= 400; dt += 40) {
-      if (dt < 0 ||
-          dt + static_cast<int>(kCostasSamples) > static_cast<int>(chunk.size())) {
-        continue;
-      }
+    for (int dt = 0; dt <= static_cast<int>(kSearchMargin); dt += 60) {
       double sig = 0.0;
       double total = 0.0;
       for (std::size_t sym = 0; sym < kCostas7.size(); ++sym) {
@@ -431,11 +541,12 @@ bool Demodulator::acquire_costas() {
           double const e =
               std::norm(correlate_tone(s, test_base + t * kToneSpacingHz));
           total += e;
-          if (t == kCostas7[sym]) sig += e;
+          if (t == kCostas7[sym])
+            sig += e;
         }
       }
-      double const noise = std::max(1e-12, (total - sig) / 7.0);
-      double const ratio = (sig / 7.0) / noise;
+      double const noise = std::max(1e-12, (total - sig) / 49.0);
+      double const ratio = (sig / kCostas7.size()) / noise;
       if (ratio > best_score) {
         best_score = ratio;
         best_hz = test_base;
@@ -444,14 +555,15 @@ bool Demodulator::acquire_costas() {
     }
   }
 
-  double coarse_hz = best_hz;
-  int coarse_offset = best_offset;
+  // Fine search: +/- 1 Hz in 0.25 Hz steps, +/- 60 samples in 10-sample steps.
+  double const coarse_hz = best_hz;
+  int const coarse_offset = best_offset;
   best_score = 0.0;
   for (int df = -4; df <= 4; ++df) {
     double const test_base = coarse_hz + df * 0.25;
-    for (int dt = coarse_offset - 40; dt <= coarse_offset + 40; dt += 8) {
-      if (dt < 0 ||
-          dt + static_cast<int>(kCostasSamples) > static_cast<int>(chunk.size())) {
+    for (int dt = coarse_offset - 60; dt <= coarse_offset + 60; dt += 10) {
+      if (dt < 0 || dt + static_cast<int>(kCostasSamples) >
+                        static_cast<int>(chunk.size())) {
         continue;
       }
       double sig = 0.0;
@@ -469,6 +581,7 @@ bool Demodulator::acquire_costas() {
     }
   }
 
+  // Require at least 4 of 7 Costas symbols to match before accepting lock.
   int matches = 0;
   for (std::size_t sym = 0; sym < kCostas7.size(); ++sym) {
     std::span<const float> s(chunk.data() + best_offset + sym * kSymbolSamples,
@@ -483,14 +596,15 @@ bool Demodulator::acquire_costas() {
         best_t = t;
       }
     }
-    if (best_t == kCostas7[sym]) ++matches;
+    if (best_t == kCostas7[sym])
+      ++matches;
   }
-
-  if (matches < 4) return false;
+  if (matches < 4)
+    return false;
 
   locked_base_hz_ = best_hz;
   std::size_t const consume =
-      static_cast<std::size_t>(best_offset) + kCostasSamples;
+      kRsidGapSamples + static_cast<std::size_t>(best_offset) + kCostasSamples;
   buffer_.erase(buffer_.begin(),
                 buffer_.begin() + static_cast<std::ptrdiff_t>(consume));
   return true;
@@ -498,6 +612,7 @@ bool Demodulator::acquire_costas() {
 
 float Demodulator::measure_tone_afc_error(std::size_t sym_start, int tone,
                                           double center_hz) const {
+  // Measure phase drift between the first and second halves of a symbol.
   constexpr std::size_t kHalf = kSymbolSamples / 2;
   std::array<float, kHalf> first_half{};
   std::array<float, kHalf> second_half{};
@@ -509,12 +624,16 @@ float Demodulator::measure_tone_afc_error(std::size_t sym_start, int tone,
   double const tone_hz = center_hz + tone * kToneSpacingHz;
   auto const z1 = correlate_tone(first_half, tone_hz);
   auto const z2 = correlate_tone(second_half, tone_hz);
-  double const dphi = std::arg(z2 * std::conj(z1));
+  // Remove the reference oscillator's expected half-symbol phase advance so
+  // only the residual frequency offset error remains.
+  double const expected = kTwoPi * tone_hz * static_cast<double>(kHalf) /
+                          static_cast<double>(kSampleRate);
+  double const dphi = std::arg(z2 * std::conj(z1) * std::polar(1.0, -expected));
   return static_cast<float>(dphi / (kTwoPi * 0.05));
 }
 
-bool Demodulator::decode_next_block(std::vector<std::uint8_t>& out_bytes,
-                                    bool& is_last, float& block_snr) {
+bool Demodulator::decode_next_block(std::vector<std::uint8_t> &out_bytes,
+                                    bool &is_last, float &block_snr) {
   constexpr std::size_t kBlockSamples = kLdpcDataSymbols * kSymbolSamples;
   std::array<std::array<float, kNumTones>, kLdpcDataSymbols> mag{};
 
@@ -522,7 +641,8 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t>& out_bytes,
   double noise_power_sum = 0.0;
 
   for (int sym = 0; sym < kLdpcDataSymbols; ++sym) {
-    std::size_t const sym_start = static_cast<std::size_t>(sym * kSymbolSamples);
+    std::size_t const sym_start =
+        static_cast<std::size_t>(sym * kSymbolSamples);
     std::array<float, kSymbolSamples> sym_buf{};
     for (int i = 0; i < kSymbolSamples; ++i) {
       sym_buf[i] = buffer_[sym_start + i];
@@ -549,27 +669,31 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t>& out_bytes,
     sig_power_sum += sig_p;
     noise_power_sum += std::max(1e-9f, (total_power - sig_p) / 7.0f);
 
+    // Decision-directed AFC update clamped within +/- kMaxAfcOffsetHz.
     float const freq_err =
         measure_tone_afc_error(sym_start, best_tone, locked_base_hz_);
-    if (std::isfinite(freq_err) && std::abs(freq_err) < 8.0f) {
-      locked_base_hz_ = std::clamp(
-          locked_base_hz_ + 0.15 * static_cast<double>(freq_err),
-          watch_hz_ - kMaxAfcOffsetHz, watch_hz_ + kMaxAfcOffsetHz);
+    if (std::isfinite(freq_err) && std::abs(freq_err) < 3.0f) {
+      locked_base_hz_ =
+          std::clamp(locked_base_hz_ + 0.02 * static_cast<double>(freq_err),
+                     watch_hz_ - kMaxAfcOffsetHz, watch_hz_ + kMaxAfcOffsetHz);
     }
   }
 
+  // Compute max-log MAP bit LLRs across the 3 Gray/binary bit planes.
   std::array<float, kLdpcCodeBits> llrs{};
   for (int sym = 0; sym < kLdpcDataSymbols; ++sym) {
-    auto const& p = mag[sym];
-    llrs[3 * sym]     = std::max({p[4], p[5], p[6], p[7]}) -
-                        std::max({p[0], p[1], p[2], p[3]});
-    llrs[3 * sym + 1] = std::max({p[2], p[3], p[6], p[7]}) -
-                        std::max({p[0], p[1], p[4], p[5]});
-    llrs[3 * sym + 2] = std::max({p[1], p[3], p[5], p[7]}) -
-                        std::max({p[0], p[2], p[4], p[6]});
+    auto const &p = mag[sym];
+    llrs[3 * sym] =
+        std::max({p[4], p[5], p[6], p[7]}) - std::max({p[0], p[1], p[2], p[3]});
+    llrs[3 * sym + 1] =
+        std::max({p[2], p[3], p[6], p[7]}) - std::max({p[0], p[1], p[4], p[5]});
+    llrs[3 * sym + 2] =
+        std::max({p[1], p[3], p[5], p[7]}) - std::max({p[0], p[2], p[4], p[6]});
   }
 
-  float sum = 0.0f, sq = 0.0f;
+  // Normalize LLR variance to match belief-propagation channel scaling.
+  float sum = 0.0f;
+  float sq = 0.0f;
   for (float v : llrs) {
     sum += v;
     sq += v * v;
@@ -577,12 +701,14 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t>& out_bytes,
   float const mean = sum / kLdpcCodeBits;
   float const sigma =
       std::sqrt(std::max(1e-12f, sq / kLdpcCodeBits - mean * mean));
-  for (float& v : llrs) v = (v / sigma) * 2.83f;
+  for (float &v : llrs) {
+    v = (v / sigma) * 2.83f;
+  }
 
   std::array<std::int8_t, kLdpcPayloadBits> payload_bits{};
   std::array<std::int8_t, kLdpcCodeBits> codeword_bits{};
-  int const hard_errors = decoder::belief_propagation(
-      llrs, payload_bits, codeword_bits, 60, true);
+  int const hard_errors =
+      decoder::belief_propagation(llrs, payload_bits, codeword_bits, 60, true);
 
   buffer_.erase(buffer_.begin(),
                 buffer_.begin() + static_cast<std::ptrdiff_t>(kBlockSamples));
@@ -591,6 +717,7 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t>& out_bytes,
     return false;
   }
 
+  // Unpack 72 payload bits (9 bytes) and 3 block control flags (bit 1 = last).
   out_bytes.assign(kBytesPerBlock, 0);
   for (int bit = 0; bit < 72; ++bit) {
     if (payload_bits[bit] != 0) {
@@ -601,11 +728,11 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t>& out_bytes,
       (payload_bits[72] << 2) | (payload_bits[73] << 1) | payload_bits[74];
   is_last = (flags & 0x02u) != 0;
 
+  // Convert in-band tone SNR to standard 2500 Hz reference bandwidth.
   double const snr_in_bin = sig_power_sum / std::max(1e-9, noise_power_sum);
-  block_snr =
-      static_cast<float>(10.0 * std::log10(std::max(1e-6, snr_in_bin - 1.0)) - 24.0);
+  block_snr = static_cast<float>(
+      10.0 * std::log10(std::max(1e-6, snr_in_bin - 1.0)) - 24.0);
   return true;
 }
 
-}  // namespace js8core::js8_80
-
+} // namespace js8core::js8_80

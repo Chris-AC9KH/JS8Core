@@ -83,9 +83,11 @@ class Demodulator {
 
   std::deque<float> buffer_;
   std::size_t samples_since_rsid_check_ = 0;
+  double peak_ratio_ = 0.0;  // best RSID candidate waiting to be confirmed
+  double peak_center_hz_ = 0.0;
+  int peak_lag_ = 0;
   std::vector<std::uint8_t> assembled_payload_;
   std::vector<float> block_snrs_;
 };
 
 }  // namespace js8core::js8_80
-
