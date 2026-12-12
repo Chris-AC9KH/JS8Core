@@ -2967,7 +2967,7 @@ std::size_t run_decode(dec_data const& state,
   emit(events::DecodeStarted{submodes});
 
   if ((submodes & (1 << ProfileE::bit_index)) != 0) {
-    total += run(decoder_e, state.params.kposE, state.params.kszE, deep_e, iterative[3], 3);
+    total += run(decoder_e, state.params.kposE, state.params.kszE, deep_e, iterative[2], 2);
   }
   if ((submodes & (1 << ProfileB::bit_index)) != 0) {
     total += run(decoder_b, state.params.kposB, state.params.kszB, deep_b, iterative[1], 1);

@@ -209,7 +209,14 @@ struct Spectrum {
   float peak_db = 0.0f;
 };
 
-using Variant = std::variant<DecodeStarted, SyncStart, SyncState, Decoded, DecodeFinished, Spectrum>;
+// JS8 80 modem
+struct Js880Decoded {
+  float frequency_hz = 0.0f;
+  float snr_db = 0.0f;
+  std::vector<std::uint8_t> payload;
+};
+
+using Variant = std::variant<DecodeStarted, SyncStart, SyncState, Decoded, DecodeFinished, Spectrum, Js880Decoded>;
 
 }  // namespace events
 
@@ -359,6 +366,11 @@ public:
   // value takes effect at the next captured buffer.
   virtual void set_time_drift_ms(std::int64_t drift_ms) = 0;
   virtual std::int64_t time_drift_ms() const = 0;
+    
+  virtual bool transmit_js8_80(std::span<const std::uint8_t> payload,
+                               double audio_frequency_hz,
+                               double tx_delay_s = 0.0) = 0;
+  virtual void set_js8_80_frequency(double audio_frequency_hz) = 0;
 };
 
 std::unique_ptr<Js8Engine> make_engine(EngineConfig const& config,
