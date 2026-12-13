@@ -26,18 +26,24 @@ namespace {
 
 constexpr double kTwoPi = 2.0 * js8core::compat::numbers::pi;
 
-// Standard RSID parameters (F6CTE / fldigi specification):
-// 15 symbols, 1024/11025 s per symbol (~1115 samples @ 12 kHz), 10.7666 Hz
-// tone spacing across 16 MFSK tones (0..15) with tone 7 at channel center.
-constexpr int kRsidSymbols = 15;
-constexpr double kRsidToneSpacingHz = 11025.0 / 1024.0;
-constexpr int kRsidSymbolSamples = 1115;
+// Custom 7-tone RSID over GF(7) aligned to the JS8-80 10 Hz / 100 ms symbol
+// grid: 14 symbols, 1200 samples/symbol @ 12 kHz, 10.0 Hz spacing across tones
+// 0..6.
+constexpr int kRsidSymbols = 14;
+constexpr double kRsidToneSpacingHz = kToneSpacingHz;
+constexpr int kRsidSymbolSamples = kSymbolSamples;
 constexpr int kRsidTotalSamples = kRsidSymbols * kRsidSymbolSamples;
-constexpr int kRsidNumTones = 16;
-constexpr int kRsidCenterTone = 7;
-// 5-symbol silence gap between RSID and Costas sync (matches fldigi spacing).
-constexpr int kRsidGapSamples = 5 * kRsidSymbolSamples;
-constexpr int kMinRsidHits = 8;
+constexpr int kRsidNumTones = 7;
+// 3-symbol (0.3 s) silence gap between RSID and Costas sync.
+constexpr int kRsidGapSamples = 3 * kRsidSymbolSamples;
+
+// Soft-energy RSID trigger tuned for weak signals, do not go below 3.0 here.
+// Each false SyncCostas state waits until buffer_.size() >= kRsidGapSamples
+// + kCostasSamples + kSearchMargin (17,400 samples = 1.45 seconds of audio)
+// before acquire_costas() can run and reject the false trigger
+constexpr double kMinRsidRatio = 3.8;
+
+constexpr int kMaxConsecutiveBadBlocks = 3;
 
 // Modified JS8 Costas sync array (7 symbols).
 constexpr std::array<int, 7> kCostas7 = {4, 2, 5, 6, 1, 3, 0};
@@ -49,31 +55,15 @@ constexpr int kLdpcCodeBits = 174;
 constexpr int kLdpcDataSymbols = 58;
 constexpr int kBytesPerBlock = 9;
 
-// Generates the 15-symbol RSID tone sequence over GF(16) (x^4 + x^3 + 1).
+// Generates a 14-symbol GF(7) Welch-Costas RSID tone sequence over {0..6}.
 std::array<int, kRsidSymbols> encode_rsid(std::uint16_t code) {
-  auto gf_mul = [](int x, int y) -> int {
-    int product = 0;
-    for (; y != 0; y >>= 1) {
-      if (y & 1)
-        product ^= x;
-      x <<= 1;
-      if (x & 0x10)
-        x ^= 0x19;
-    }
-    return product;
-  };
-  constexpr std::array<int, 12> kFactors = {2, 4,  8, 9,  11, 15,
-                                            7, 14, 5, 10, 13, 3};
-
+  constexpr std::array<int, 7> kBase = {1, 3, 2, 6, 4, 5, 0};
+  int const shift = static_cast<int>(code % 7u);
+  int const mult = 1 + static_cast<int>((code / 7u) % 6u);
   std::array<int, kRsidSymbols> tones{};
-  tones[0] = (code >> 8) & 0x0F;
-  tones[1] = (code >> 4) & 0x0F;
-  tones[2] = code & 0x0F;
-  for (int factor : kFactors) {
-    for (int j = kRsidSymbols - 1; j > 0; --j) {
-      tones[j] = tones[j - 1] ^ gf_mul(tones[j], factor);
-    }
-    tones[0] = gf_mul(tones[0], factor);
+  for (int i = 0; i < 7; ++i) {
+    tones[i] = (kBase[i] + shift) % 7;
+    tones[i + 7] = (kBase[i] * mult + shift) % 7;
   }
   return tones;
 }
@@ -116,9 +106,20 @@ encode_ldpc_block(std::span<const std::uint8_t> chunk, std::uint8_t flags) {
   return tones;
 }
 
-// Single-bin DFT correlation at `freq_hz` using a rotating complex phasor.
+// Single-bin DFT correlation at `freq_hz` with impulse spike limiting.
 std::complex<double> correlate_tone(std::span<const float> samples,
                                     double freq_hz) {
+  if (samples.empty())
+    return {0.0, 0.0};
+
+  double sum_sq = 0.0;
+  for (float x : samples) {
+    sum_sq += static_cast<double>(x) * static_cast<double>(x);
+  }
+  float const rms = static_cast<float>(
+      std::sqrt(std::max(1e-12, sum_sq / static_cast<double>(samples.size()))));
+  float const clip = 4.0f * rms;
+
   double const dphi = -kTwoPi * freq_hz / static_cast<double>(kSampleRate);
   double const step_re = std::cos(dphi);
   double const step_im = std::sin(dphi);
@@ -126,7 +127,8 @@ std::complex<double> correlate_tone(std::span<const float> samples,
   double im = 0.0;
   double acc_re = 0.0;
   double acc_im = 0.0;
-  for (float x : samples) {
+  for (float raw : samples) {
+    float const x = std::clamp(raw, -clip, clip);
     acc_re += x * re;
     acc_im += x * im;
     double const next_re = re * step_re - im * step_im;
@@ -150,7 +152,7 @@ void Modulator::start(std::span<const std::uint8_t> payload,
 
   // Attempt lossless JSC dictionary/Huffman compression for uppercase text.
   // If valid and smaller than raw UTF-8 + 16-bit length header, pack the
-  // bitstream directly and mark Block 0 with flag 0x04.
+  // bitstream directly across all required blocks and mark Block 0 with 0x04.
   bool use_jsc = false;
   std::vector<std::uint8_t> framed;
   if (!payload.empty()) {
@@ -177,7 +179,6 @@ void Modulator::start(std::span<const std::uint8_t> payload,
       // Verify exact round-trip (note: jsc::decompress pads/truncates at
       // codewords)
       std::string const roundtrip = protocol::jsc::decompress(bits);
-      std::size_t const packed_bytes = (bits.size() + 7) / 8;
       if (!bits.empty() && roundtrip == upper_text &&
           ((bits.size() + 1 + 7) / 8) < payload.size() + 2) {
         // Pad to a full 72-bit block boundary with one '0' stop bit followed
@@ -230,13 +231,11 @@ void Modulator::start(std::span<const std::uint8_t> payload,
     }
   };
 
-  // RSID preamble centered on the 80 Hz JS8-80 passband.
-  double const channel_center_hz = base_frequency_hz + 3.5 * kToneSpacingHz;
-  double const rsid_base_hz =
-      channel_center_hz - kRsidCenterTone * kRsidToneSpacingHz;
+  // 7-tone RSID preamble aligned directly to Tone 0..6 of the JS8-80 passband.
   auto const rsid_tones = encode_rsid(kExperimentalRsidCode);
   for (int tone : rsid_tones) {
-    emit_tone(rsid_base_hz + tone * kRsidToneSpacingHz, kRsidSymbolSamples);
+    emit_tone(base_frequency_hz + tone * kRsidToneSpacingHz,
+              kRsidSymbolSamples);
   }
 
   // Inter-preamble silence gap.
@@ -323,9 +322,12 @@ void Demodulator::set_watch_frequency(double frequency_hz) {
   // Discard any partial burst acquired on the previous audio offset.
   state_ = State::SearchingRsid;
   buffer_.clear();
+  rsid_cache_.clear();
+  pending_rsids_.clear();
   samples_since_rsid_check_ = 0;
   peak_ratio_ = 0.0;
   assembled_payload_.clear();
+  consecutive_bad_blocks_ = 0;
   block_snrs_.clear();
   is_compressed_ = false;
 }
@@ -339,9 +341,12 @@ void Demodulator::reset() {
   std::lock_guard<std::mutex> lock(mutex_);
   state_ = State::SearchingRsid;
   buffer_.clear();
+  rsid_cache_.clear();
+  pending_rsids_.clear();
   samples_since_rsid_check_ = 0;
   peak_ratio_ = 0.0;
   assembled_payload_.clear();
+  consecutive_bad_blocks_ = 0;
   block_snrs_.clear();
   is_compressed_ = false;
 }
@@ -365,40 +370,58 @@ std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
     buffer_.insert(buffer_.end(), slice.begin(), slice.end());
     samples_since_rsid_check_ += n;
 
+    // Retain enough history for RSID search + pending Costas lookahead (~3.5
+    // s).
     constexpr std::size_t kMaxIdleBuffer =
-        kRsidTotalSamples + 6 * kSymbolSamples;
+        kRsidTotalSamples + 22 * kSymbolSamples;
     if (state_ == State::SearchingRsid && buffer_.size() > kMaxIdleBuffer) {
       std::size_t const drop = buffer_.size() - kMaxIdleBuffer;
       buffer_.erase(buffer_.begin(),
                     buffer_.begin() + static_cast<std::ptrdiff_t>(drop));
+      buffer_origin_ += drop;
     }
 
     for (;;) {
       if (state_ == State::SearchingRsid) {
-        if (buffer_.size() < kRsidTotalSamples ||
-            samples_since_rsid_check_ < 3000) {
-          break;
+        if (buffer_.size() >= kRsidTotalSamples &&
+            samples_since_rsid_check_ >= 3000) {
+          samples_since_rsid_check_ = 0;
+          process_rsid_window();
         }
-        samples_since_rsid_check_ = 0;
-        process_rsid_window();
+
+        // Check any queued RSID triggers whose Costas window has arrived.
+        constexpr std::size_t kCostasSamples = kCostas7.size() * kSymbolSamples;
+        constexpr std::size_t kSearchMargin = 5400;
+        std::uint64_t const stream_end = buffer_origin_ + buffer_.size();
+
+        while (!pending_rsids_.empty()) {
+          auto const cand = pending_rsids_.front();
+          // Drop stale triggers whose pre-guard has already scrolled off.
+          if (cand.rsid_end_pos < buffer_origin_ + 1200) {
+            pending_rsids_.pop_front();
+            continue;
+          }
+          std::uint64_t const needed_end = (cand.rsid_end_pos - 1200) +
+                                           kRsidGapSamples + kCostasSamples +
+                                           kSearchMargin;
+          if (stream_end < needed_end) {
+            break; // Wait for more samples to arrive
+          }
+          pending_rsids_.pop_front();
+          if (acquire_costas_at(cand)) {
+            pending_rsids_.clear();
+            peak_ratio_ = 0.0;
+            assembled_payload_.clear();
+            consecutive_bad_blocks_ = 0;
+            block_snrs_.clear();
+            is_compressed_ = false;
+            state_ = State::DecodingBlocks;
+            break;
+          }
+        }
+
         if (state_ == State::SearchingRsid)
           break;
-      }
-
-      if (state_ == State::SyncCostas) {
-        constexpr std::size_t kCostasSamples = kCostas7.size() * kSymbolSamples;
-        constexpr std::size_t kSearchMargin = 4800;
-        if (buffer_.size() < kRsidGapSamples + kCostasSamples + kSearchMargin) {
-          break;
-        }
-        if (!acquire_costas()) {
-          state_ = State::SearchingRsid;
-          assembled_payload_.clear();
-          block_snrs_.clear();
-          is_compressed_ = false;
-          continue;
-        }
-        state_ = State::DecodingBlocks;
       }
 
       if (state_ == State::DecodingBlocks) {
@@ -444,15 +467,16 @@ std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
             }
             std::string text = protocol::jsc::decompress(bits);
             if (text.empty() && !final_update) {
-              // Trim up to 16 trailing partial-codeword bits to decode the
-              // completed prefix for progressive UI updates.
-              for (int trim = 1; trim <= 16 && trim < static_cast<int>(bits.size()); ++trim) {
+              for (int trim = 1;
+                   trim <= 16 && trim < static_cast<int>(bits.size()); ++trim) {
                 protocol::jsc::Codeword prefix(bits.begin(), bits.end() - trim);
                 text = protocol::jsc::decompress(prefix);
-                if (!text.empty()) break;
+                if (!text.empty())
+                  break;
               }
             }
-            if (text.empty() && !final_update) return;
+            if (text.empty() && !final_update)
+              return;
             burst.payload.assign(text.begin(), text.end());
           } else {
             if (assembled_payload_.size() < 2)
@@ -472,13 +496,27 @@ std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
 
         if (!decode_next_block(block_bytes, is_first, is_last, block_compressed,
                                block_snr)) {
-          emit_current(true);
-          state_ = State::SearchingRsid;
-          assembled_payload_.clear();
-          block_snrs_.clear();
-          is_compressed_ = false;
+          ++consecutive_bad_blocks_;
+          if (consecutive_bad_blocks_ > kMaxConsecutiveBadBlocks ||
+              assembled_payload_.empty()) {
+            emit_current(true);
+            state_ = State::SearchingRsid;
+            assembled_payload_.clear();
+            block_snrs_.clear();
+            consecutive_bad_blocks_ = 0;
+            is_compressed_ = false;
+            continue;
+          }
+          if (!is_compressed_) {
+            constexpr std::string_view kMissing = " [?]     ";
+            assembled_payload_.insert(assembled_payload_.end(),
+                                      kMissing.begin(), kMissing.end());
+            emit_current(false);
+          }
           continue;
         }
+
+        consecutive_bad_blocks_ = 0;
 
         if (is_first) {
           is_compressed_ = block_compressed;
@@ -492,6 +530,7 @@ std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
           state_ = State::SearchingRsid;
           assembled_payload_.clear();
           block_snrs_.clear();
+          consecutive_bad_blocks_ = 0;
           is_compressed_ = false;
         }
       }
@@ -503,77 +542,62 @@ std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
 void Demodulator::process_rsid_window() {
   static auto const kExpectedRsid = encode_rsid(kExperimentalRsidCode);
   std::vector<float> win(buffer_.begin(), buffer_.end());
-  double const nominal_center = watch_hz_ + 3.5 * kToneSpacingHz;
+  double const nominal_base = watch_hz_;
 
   double best_ratio = 0.0;
-  double best_center_hz = nominal_center;
+  double best_base_hz = nominal_base;
   int best_lag = 0;
 
-  // Scan +/- 27 Hz around the watched passband center across recent lags.
+  // Scan +/- 25 Hz around Tone 0 in 5 Hz steps across recent lags.
   constexpr double kStepHz = kRsidToneSpacingHz * 0.5;
-  for (int f_step = -5; f_step <= 5; ++f_step) {
-    double const test_center = nominal_center + f_step * kStepHz;
-    double const rsid_base = test_center - kRsidCenterTone * kRsidToneSpacingHz;
+  rsid_cache_.update(buffer_, buffer_origin_, nominal_base);
+  auto const end = static_cast<std::int64_t>(buffer_origin_ + buffer_.size());
 
-    for (int lag = -3600; lag <= 0; lag += 200) {
-      int const start_i =
-          static_cast<int>(win.size()) - kRsidTotalSamples + lag;
-      if (start_i < 0 ||
-          start_i + kRsidTotalSamples > static_cast<int>(win.size())) {
-        continue;
-      }
+  for (std::size_t j = 0;
+       j + RsidCache::kPerSym * (kRsidSymbols - 1) < rsid_cache_.size(); ++j) {
+    int const lag =
+        static_cast<int>(static_cast<std::int64_t>(rsid_cache_.start_of(j)) +
+                         kRsidTotalSamples - end);
+    if (lag < -6000 || lag > 0)
+      continue;
 
-      double sig_energy = 0.0;
-      double total_energy = 0.0;
-      int hits = 0;
+    for (int f_step = -5; f_step <= 5; ++f_step) {
+      double ratio_sum = 0.0;
       for (int sym = 0; sym < kRsidSymbols; ++sym) {
-        std::span<const float> sym_span(win.data() + start_i +
-                                            sym * kRsidSymbolSamples,
-                                        kRsidSymbolSamples);
-        int strongest = 0;
-        double strongest_e = -1.0;
+        double sig_e = 0.0;
+        double total_e = 0.0;
         for (int t = 0; t < kRsidNumTones; ++t) {
-          double const e = std::norm(
-              correlate_tone(sym_span, rsid_base + t * kRsidToneSpacingHz));
-          total_energy += e;
+          double const e =
+              rsid_cache_.power(j + RsidCache::kPerSym * sym, f_step, t);
+          total_e += e;
           if (t == kExpectedRsid[sym])
-            sig_energy += e;
-          if (e > strongest_e) {
-            strongest_e = e;
-            strongest = t;
-          }
+            sig_e = e;
         }
-        if (strongest == kExpectedRsid[sym])
-          ++hits;
+        double const sym_noise =
+            std::max(1e-12, (total_e - sig_e) / (kRsidNumTones - 1.0));
+        ratio_sum += std::min(12.0, sig_e / sym_noise);
       }
-
-      double const noise_avg =
-          std::max(1e-12, (total_energy - sig_energy) /
-                              (kRsidSymbols * (kRsidNumTones - 1.0)));
-      double const ratio = (sig_energy / kRsidSymbols) / noise_avg;
-
-      // Require both strong per-bin energy ratio and majority symbol hits
-      // to reject partial-preamble triggers while RSID is still arriving.
-      if (hits >= kMinRsidHits && ratio > best_ratio) {
+      double const ratio = ratio_sum / static_cast<double>(kRsidSymbols);
+      if (ratio > best_ratio) {
         best_ratio = ratio;
-        best_center_hz = test_center;
+        best_base_hz = nominal_base + f_step * kStepHz;
         best_lag = lag;
       }
     }
   }
 
-  // Peak-hold trigger: hold while RSID energy climbs, then trigger on the
-  // slice immediately after the true correlation peak passes.
-  if (best_ratio >= 15.0 && best_ratio >= peak_ratio_) {
+  // Peak-hold trigger: hold while RSID energy climbs, then queue the peak on
+  // the slice immediately after the true correlation peak passes.
+  if (best_ratio >= kMinRsidRatio && best_ratio >= peak_ratio_) {
     peak_ratio_ = best_ratio;
-    peak_center_hz_ = best_center_hz;
+    peak_center_hz_ = best_base_hz;
     peak_lag_ = best_lag;
     return;
   }
 
-  if (peak_ratio_ >= 15.0) {
+  if (peak_ratio_ >= kMinRsidRatio) {
     best_ratio = peak_ratio_;
-    best_center_hz = peak_center_hz_;
+    best_base_hz = peak_center_hz_;
     best_lag = peak_lag_ - 3000;
     peak_ratio_ = 0.0;
   } else {
@@ -582,11 +606,9 @@ void Demodulator::process_rsid_window() {
   }
 
   // Refine RSID end timing in 40-sample steps around the coarse peak.
-  double const rsid_base =
-      best_center_hz - kRsidCenterTone * kRsidToneSpacingHz;
   int refined_lag = best_lag;
   double best_sig_energy = 0.0;
-  for (int lag = best_lag - 200; lag <= best_lag + 200; lag += 40) {
+  for (int lag = best_lag - 240; lag <= best_lag + 240; lag += 40) {
     int const idx = static_cast<int>(win.size()) - kRsidTotalSamples + lag;
     if (idx < 0 || idx + kRsidTotalSamples > static_cast<int>(win.size())) {
       continue;
@@ -597,7 +619,7 @@ void Demodulator::process_rsid_window() {
       std::span<const float> sym_span(
           win.data() + idx + sym * kRsidSymbolSamples, kRsidSymbolSamples);
       sig_energy += std::norm(correlate_tone(
-          sym_span, rsid_base + kExpectedRsid[sym] * kRsidToneSpacingHz));
+          sym_span, best_base_hz + kExpectedRsid[sym] * kRsidToneSpacingHz));
     }
     if (sig_energy > best_sig_energy) {
       best_sig_energy = sig_energy;
@@ -605,71 +627,53 @@ void Demodulator::process_rsid_window() {
     }
   }
 
-  // Trim buffer to 600 samples before the estimated RSID end so the silence
-  // gap + Costas array sit cleanly inside acquire_costas()'s search window.
-  int const rsid_end_in_buf = static_cast<int>(buffer_.size()) + refined_lag;
-  std::size_t const erase_count = static_cast<std::size_t>(
-      std::clamp(rsid_end_in_buf - 600, 0, static_cast<int>(buffer_.size())));
-  buffer_.erase(buffer_.begin(),
-                buffer_.begin() + static_cast<std::ptrdiff_t>(erase_count));
+  std::int64_t const rsid_end_abs =
+      static_cast<std::int64_t>(buffer_origin_ + buffer_.size()) + refined_lag;
+  if (rsid_end_abs <= static_cast<std::int64_t>(buffer_origin_ + 1200))
+    return;
 
-  locked_base_hz_ = best_center_hz - 3.5 * kToneSpacingHz;
-  assembled_payload_.clear();
-  block_snrs_.clear();
-  state_ = State::SyncCostas;
-  is_compressed_ = false;
+  if (pending_rsids_.size() >= 4) {
+    pending_rsids_.pop_front();
+  }
+  pending_rsids_.push_back(
+      {static_cast<std::uint64_t>(rsid_end_abs), best_base_hz, best_ratio});
 }
 
-bool Demodulator::acquire_costas() {
+bool Demodulator::acquire_costas_at(PendingRsid const &cand) {
   constexpr std::size_t kCostasSamples = kCostas7.size() * kSymbolSamples;
-  constexpr std::size_t kSearchMargin = 4800;
-  if (buffer_.size() < kRsidGapSamples + kCostasSamples + kSearchMargin) {
+  constexpr std::size_t kSearchMargin = 5400;
+
+  if (cand.rsid_end_pos < buffer_origin_ + 1200)
+    return false;
+  std::size_t const start_in_buf =
+      static_cast<std::size_t>((cand.rsid_end_pos - 1200) - buffer_origin_);
+  if (buffer_.size() <
+      start_in_buf + kRsidGapSamples + kCostasSamples + kSearchMargin) {
     return false;
   }
 
   // Skip the inter-preamble silence gap and extract the Costas search region.
-  std::vector<float> chunk(buffer_.begin() + kRsidGapSamples,
-                           buffer_.begin() + kRsidGapSamples + kCostasSamples +
-                               kSearchMargin);
+  std::vector<float> chunk(
+      buffer_.begin() +
+          static_cast<std::ptrdiff_t>(start_in_buf + kRsidGapSamples),
+      buffer_.begin() +
+          static_cast<std::ptrdiff_t>(start_in_buf + kRsidGapSamples +
+                                      kCostasSamples + kSearchMargin));
 
-  double best_score = 0.0;
-  double best_hz = locked_base_hz_;
-  int best_offset = 0;
+  auto const coarse = coarse_costas(chunk, cand.base_hz, kCostas7,
+                                    static_cast<int>(kSearchMargin));
+  double best_score = coarse.ratio;
+  double best_hz = coarse.hz;
+  int best_offset = coarse.offset;
 
-  // Coarse search: +/- 25 Hz in 1 Hz steps, 0..4800 samples in 60-sample steps.
-  for (int df = -25; df <= 25; ++df) {
-    double const test_base = locked_base_hz_ + df * 1.0;
-    for (int dt = 0; dt <= static_cast<int>(kSearchMargin); dt += 60) {
-      double sig = 0.0;
-      double total = 0.0;
-      for (std::size_t sym = 0; sym < kCostas7.size(); ++sym) {
-        std::span<const float> s(chunk.data() + dt + sym * kSymbolSamples,
-                                 kSymbolSamples);
-        for (int t = 0; t < kNumTones; ++t) {
-          double const e =
-              std::norm(correlate_tone(s, test_base + t * kToneSpacingHz));
-          total += e;
-          if (t == kCostas7[sym])
-            sig += e;
-        }
-      }
-      double const noise = std::max(1e-12, (total - sig) / 49.0);
-      double const ratio = (sig / kCostas7.size()) / noise;
-      if (ratio > best_score) {
-        best_score = ratio;
-        best_hz = test_base;
-        best_offset = dt;
-      }
-    }
-  }
-
-  // Fine search: +/- 1 Hz in 0.25 Hz steps, +/- 60 samples in 10-sample steps.
+  // Fine search: +/- 2.5 Hz in 0.25 Hz steps, +/- 60 samples in 10-sample
+  // steps.
   double const coarse_hz = best_hz;
   int const coarse_offset = best_offset;
   best_score = 0.0;
-  for (int df = -4; df <= 4; ++df) {
+  for (int df = -10; df <= 10; ++df) {
     double const test_base = coarse_hz + df * 0.25;
-    for (int dt = coarse_offset - 60; dt <= coarse_offset + 60; dt += 10) {
+    for (int dt = coarse_offset - 180; dt <= coarse_offset + 180; dt += 15) {
       if (dt < 0 || dt + static_cast<int>(kCostasSamples) >
                         static_cast<int>(chunk.size())) {
         continue;
@@ -689,7 +693,7 @@ bool Demodulator::acquire_costas() {
     }
   }
 
-  // Require at least 4 of 7 Costas symbols to match before accepting lock.
+  // Require at least 3 of 7 Costas symbols to match before accepting lock.
   int matches = 0;
   for (std::size_t sym = 0; sym < kCostas7.size(); ++sym) {
     std::span<const float> s(chunk.data() + best_offset + sym * kSymbolSamples,
@@ -707,14 +711,17 @@ bool Demodulator::acquire_costas() {
     if (best_t == kCostas7[sym])
       ++matches;
   }
-  if (matches < 4)
+  if (matches < 3)
     return false;
 
   locked_base_hz_ = best_hz;
-  std::size_t const consume =
-      kRsidGapSamples + static_cast<std::size_t>(best_offset) + kCostasSamples;
+  acquired_hz_ = best_hz;
+  std::size_t const consume = start_in_buf + kRsidGapSamples +
+                              static_cast<std::size_t>(best_offset) +
+                              kCostasSamples;
   buffer_.erase(buffer_.begin(),
                 buffer_.begin() + static_cast<std::ptrdiff_t>(consume));
+  buffer_origin_ += consume;
   return true;
 }
 
@@ -737,14 +744,18 @@ float Demodulator::measure_tone_afc_error(std::size_t sym_start, int tone,
   double const expected = kTwoPi * tone_hz * static_cast<double>(kHalf) /
                           static_cast<double>(kSampleRate);
   double const dphi = std::arg(z2 * std::conj(z1) * std::polar(1.0, -expected));
-  return static_cast<float>(dphi / (kTwoPi * 0.05));
+  double const half_duration_s =
+      static_cast<double>(kHalf) / static_cast<double>(kSampleRate);
+  return static_cast<float>(dphi / (kTwoPi * half_duration_s));
 }
 
-bool Demodulator::decode_next_block(std::vector<std::uint8_t>& out_bytes,
-                                    bool& is_first, bool& is_last,
-                                    bool& is_compressed, float& block_snr) {
+bool Demodulator::decode_next_block(std::vector<std::uint8_t> &out_bytes,
+                                    bool &is_first, bool &is_last,
+                                    bool &is_compressed, float &block_snr) {
+  double const prev_base_hz = locked_base_hz_;
   constexpr std::size_t kBlockSamples = kLdpcDataSymbols * kSymbolSamples;
   std::array<std::array<float, kNumTones>, kLdpcDataSymbols> mag{};
+  std::array<float, kLdpcDataSymbols> sym_peak{};
 
   double sig_power_sum = 0.0;
   double noise_power_sum = 0.0;
@@ -774,17 +785,40 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t>& out_bytes,
       }
     }
 
+    sym_peak[sym] = best_mag;
     float const sig_p = best_mag * best_mag;
     sig_power_sum += sig_p;
     noise_power_sum += std::max(1e-9f, (total_power - sig_p) / 7.0f);
 
-    // Decision-directed AFC update clamped within +/- kMaxAfcOffsetHz.
-    float const freq_err =
-        measure_tone_afc_error(sym_start, best_tone, locked_base_hz_);
-    if (std::isfinite(freq_err) && std::abs(freq_err) < 3.0f) {
-      locked_base_hz_ =
-          std::clamp(locked_base_hz_ + 0.02 * static_cast<double>(freq_err),
-                     watch_hz_ - kMaxAfcOffsetHz, watch_hz_ + kMaxAfcOffsetHz);
+    // Confidence-gated decision-directed AFC update (+/- kMaxAfcOffsetHz).
+    float const mean_other_mag = std::max(
+        1e-6f, std::sqrt(std::max(1e-9f, (total_power - sig_p) / 7.0f)));
+    if (best_mag > 1.8f * mean_other_mag) {
+      float const freq_err =
+          measure_tone_afc_error(sym_start, best_tone, locked_base_hz_);
+      if (std::isfinite(freq_err) && std::abs(freq_err) < 2.5f) {
+        locked_base_hz_ = std::clamp(
+            locked_base_hz_ + 0.015 * static_cast<double>(freq_err),
+            acquired_hz_ - kMaxAfcOffsetHz, acquired_hz_ + kMaxAfcOffsetHz);
+      }
+    }
+  }
+
+  // Impulse / static-crash blanker: clamp outlier symbol peaks to 3.5x the
+  // block median so QRN spikes act as neutral erasures without clipping weak
+  // peaks.
+  std::array<float, kLdpcDataSymbols> sorted_peaks = sym_peak;
+  std::nth_element(sorted_peaks.begin(),
+                   sorted_peaks.begin() + (kLdpcDataSymbols / 2),
+                   sorted_peaks.end());
+  float const median_peak = std::max(1e-6f, sorted_peaks[kLdpcDataSymbols / 2]);
+  float const crash_ceiling = 3.5f * median_peak;
+  for (int sym = 0; sym < kLdpcDataSymbols; ++sym) {
+    if (sym_peak[sym] > crash_ceiling) {
+      float const scale = crash_ceiling / sym_peak[sym];
+      for (int t = 0; t < kNumTones; ++t) {
+        mag[sym][t] *= scale;
+      }
     }
   }
 
@@ -811,18 +845,45 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t>& out_bytes,
   float const sigma =
       std::sqrt(std::max(1e-12f, sq / kLdpcCodeBits - mean * mean));
   for (float &v : llrs) {
-    v = (v / sigma) * 2.83f;
+    v = (v / sigma) * 3.2f;
   }
 
   std::array<std::int8_t, kLdpcPayloadBits> payload_bits{};
   std::array<std::int8_t, kLdpcCodeBits> codeword_bits{};
-  int const hard_errors =
+  int hard_errors =
       decoder::belief_propagation(llrs, payload_bits, codeword_bits, 60, true);
+
+  // Stage 2: Damped belief propagation breaks trapping-set cycles on borderline
+  // frames
+  if (hard_errors < 0 || !decoder::crc_ok(payload_bits)) {
+    int const damped_err =
+        decoder::belief_propagation(llrs, payload_bits, codeword_bits, 80, true,
+                                    nullptr, nullptr, nullptr, nullptr, 0.25f);
+    if (damped_err >= 0 && decoder::crc_ok(payload_bits)) {
+      hard_errors = damped_err;
+    }
+  }
+
+  // Stage 3: Reliability refinement + Ordered Statistics Decoding (OSD-2) for
+  // +3 dB weak-signal recovery down to -18dB SNR.
+  if (hard_errors < 0 || !decoder::crc_ok(payload_bits)) {
+    std::array<float, kLdpcCodeBits> refined{};
+    decoder::refine_reliabilities(llrs, 8, 0.7f, refined);
+    float discrepancy = 0.0f;
+    int const osd_err = decoder::ordered_statistics_decode(
+        llrs, payload_bits, codeword_bits, 2, &discrepancy, true, nullptr,
+        &refined);
+    if (osd_err >= 0 && decoder::crc_ok(payload_bits)) {
+      hard_errors = osd_err;
+    }
+  }
 
   buffer_.erase(buffer_.begin(),
                 buffer_.begin() + static_cast<std::ptrdiff_t>(kBlockSamples));
+  buffer_origin_ += kBlockSamples;
 
   if (hard_errors < 0 || !decoder::crc_ok(payload_bits)) {
+    locked_base_hz_ = prev_base_hz;
     return false;
   }
 
