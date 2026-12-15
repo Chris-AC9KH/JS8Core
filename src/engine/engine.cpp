@@ -284,7 +284,6 @@ class Js8EngineImpl final : public Js8Engine {
     if (tiered_recovery_enabled())
       recovery_thread_ = std::thread([this] { recovery_loop(); });
     start_spectrum_thread();
-    js8_80_thread_ = std::thread([this] { js8_80_loop(); });
     if (deps_.rig || deps_.audio_out)
       rig_thread_ = std::thread([this] { rig_loop(); });
     if (deps_.audio_out) {
@@ -298,7 +297,6 @@ class Js8EngineImpl final : public Js8Engine {
     shutdown_decode_thread();
     shutdown_recovery_thread();
     shutdown_spectrum_thread();
-    shutdown_js8_80_thread();
     shutdown_rig_thread();
   }
 
@@ -638,23 +636,8 @@ class Js8EngineImpl final : public Js8Engine {
       total_frames_ += static_cast<int>(produced);
     }
 
-    if (produced > 0 && js8_80_enabled_.load(std::memory_order_acquire)) {
-      std::vector<float> chunk(rx_float_.begin(), rx_float_.begin() + produced);
-      bool overflow = false;
-      {
-        std::lock_guard<std::mutex> lock(js8_80_mutex_);
-        if (js8_80_queue_.size() >= kJs880MaxQueuedChunks) {
-          // Dropping audio mid-stream shifts every later symbol boundary, so
-          // a burst in progress cannot be recovered. Treat it as a gap:
-          // discard the backlog and make the demodulator resync.
-          js8_80_queue_.clear();
-          js8_80_reset_requested_ = true;
-          overflow = true;
-        }
-        js8_80_queue_.push_back({std::move(chunk), capture_session});
-      }
-      js8_80_cv_.notify_one();
-      if (overflow) {
+    if (produced > 0 && js8_80_worker_.is_enabled()) {
+      if (!js8_80_worker_.submit_samples({rx_float_.data(), produced}, capture_session)) {
         log_info("JS8 80 demodulator backlog overflow; resyncing",
                  &deferred_logs);
       }
@@ -946,11 +929,6 @@ class Js8EngineImpl final : public Js8Engine {
     std::lock_guard<std::mutex> lock(tx_mutex_);
     return js8_80_modulator_.duration_seconds();
   }
-  
-  double js8_80_tx_duration_seconds() const override {
-    std::lock_guard<std::mutex> lock(tx_mutex_);
-    return js8_80_modulator_.duration_seconds();
-  }
 
   std::int64_t time_drift_ms() const override { return time_drift_ms_.load(); }
 
@@ -1041,12 +1019,15 @@ class Js8EngineImpl final : public Js8Engine {
       spectrum_queue_.clear();
     }
     js8_80_worker_.reset();
+<<<<<<< HEAD
     {
       std::lock_guard<std::mutex> lock(js8_80_mutex_);
       js8_80_queue_.clear();
       js8_80_reset_requested_ = true;
     }
     js8_80_cv_.notify_one();
+=======
+>>>>>>> cad46c6 (refactor(js8_80): extract demodulator worker thread from engine)
     {
       std::lock_guard<std::mutex> lock(event_mutex_);
       event_queue_.clear();
@@ -1933,16 +1914,6 @@ class Js8EngineImpl final : public Js8Engine {
     spectrum_cv_.notify_one();
     if (spectrum_thread_.joinable()) spectrum_thread_.join();
   }
-  
-  void shutdown_js8_80_thread() {
-    {
-      std::lock_guard<std::mutex> lock(js8_80_mutex_);
-      js8_80_stop_ = true;
-      js8_80_queue_.clear();
-    }
-    js8_80_cv_.notify_one();
-    if (js8_80_thread_.joinable()) js8_80_thread_.join();
-  }
 
   // Carry forward any submode windows that were ready only in the snapshot
   // being replaced.
@@ -2240,56 +2211,6 @@ class Js8EngineImpl final : public Js8Engine {
     }
   }
 
-  void js8_80_loop() {
-    for (;;) {
-      Js880Chunk chunk;
-      std::optional<double> new_freq;
-      bool do_reset = false;
-      {
-        std::unique_lock<std::mutex> lock(js8_80_mutex_);
-        js8_80_cv_.wait(lock, [&] {
-          return js8_80_stop_ || js8_80_reset_requested_ ||
-                 js8_80_pending_freq_.has_value() || !js8_80_queue_.empty();
-        });
-        if (js8_80_stop_)
-          return;
-        do_reset = std::exchange(js8_80_reset_requested_, false);
-        new_freq = std::exchange(js8_80_pending_freq_, std::nullopt);
-        if (!js8_80_queue_.empty()) {
-          chunk = std::move(js8_80_queue_.front());
-          js8_80_queue_.pop_front();
-        }
-      }
-
-      if (do_reset) {
-        js8_80_demodulator_.reset();
-      }
-      if (new_freq) {
-        js8_80_demodulator_.set_watch_frequency(*new_freq);
-      }
-      // The session is the one the audio was captured in, not whatever is
-      // current when the chunk happens to be dequeued.
-      if (!chunk.samples.empty() &&
-          chunk.session == session_generation_.load(std::memory_order_acquire) &&
-          js8_80_enabled_.load(std::memory_order_acquire)) {
-        try {
-          auto bursts = js8_80_demodulator_.process(chunk.samples);
-          for (auto &burst : bursts) {
-            emit_event(events::Js880Decoded{burst.frequency_hz, burst.snr_db,
-                                            std::move(burst.payload),
-                                            burst.is_final},
-                       chunk.session);
-          }
-        } catch (...) {
-          // An escaping exception would terminate the process. Drop the
-          // demodulator state and resync on the next audio.
-          report_error("JS8 80 demodulator failed; resetting");
-          js8_80_demodulator_.reset();
-        }
-      }
-    }
-  }
-
   EngineConfig config_;
   EngineCallbacks callbacks_;
   EngineDependencies deps_;
@@ -2304,7 +2225,6 @@ class Js8EngineImpl final : public Js8Engine {
 
   std::atomic<std::int64_t> time_drift_ms_{0};
   std::atomic<int> active_submodes_{0};
-  std::atomic<bool> js8_80_enabled_{false};
   std::atomic<bool> realign_requested_{false};
   std::int64_t ring_drift_ms_ = 0;
 
@@ -2349,19 +2269,7 @@ class Js8EngineImpl final : public Js8Engine {
   TxSettings tx_settings_{};
   tx::Modulator tx_modulator_;
   js8_80::Modulator js8_80_modulator_;
-  js8_80::Demodulator js8_80_demodulator_;
-  std::thread js8_80_thread_;
-  std::mutex js8_80_mutex_;
-  std::condition_variable js8_80_cv_;
-  struct Js880Chunk {
-    std::vector<float> samples;
-    std::uint64_t session = 0;
-  };
-  static constexpr std::size_t kJs880MaxQueuedChunks = 200;
-  std::deque<Js880Chunk> js8_80_queue_;
-  std::optional<double> js8_80_pending_freq_;
-  bool js8_80_reset_requested_ = false;
-  bool js8_80_stop_ = false;
+  js8_80::DemodWorker js8_80_worker_;
   bool tx_js8_80_ = false;
   dsp::Resampler tx_resampler_;
   std::vector<float> tx_float_;
