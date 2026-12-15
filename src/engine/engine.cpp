@@ -272,6 +272,7 @@ class Js8EngineImpl final : public Js8Engine {
     if (tiered_recovery_enabled())
       recovery_thread_ = std::thread([this] { recovery_loop(); });
     start_spectrum_thread();
+    js8_80_thread_ = std::thread([this] { js8_80_loop(); });
     if (deps_.rig || deps_.audio_out)
       rig_thread_ = std::thread([this] { rig_loop(); });
     if (deps_.audio_out) {
@@ -285,6 +286,7 @@ class Js8EngineImpl final : public Js8Engine {
     shutdown_decode_thread();
     shutdown_recovery_thread();
     shutdown_spectrum_thread();
+    shutdown_js8_80_thread();
     shutdown_rig_thread();
   }
 
@@ -612,7 +614,7 @@ class Js8EngineImpl final : public Js8Engine {
       produced = rx_float_.size();
       rx_pending_.clear();
     }
-
+    
     if (produced > 0) {
       std::size_t const size = ring_.samples.size();
       std::size_t cursor = static_cast<std::size_t>(ring_.params.kin);
@@ -624,15 +626,15 @@ class Js8EngineImpl final : public Js8Engine {
       total_frames_ += static_cast<int>(produced);
     }
 
-    if (js8_80_enabled_.load(std::memory_order_acquire)) {
-      auto bursts = js8_80_demodulator_.process(
-          std::span<const float>(rx_float_.data(), produced));
-      for (auto& burst : bursts) {
-        emit_event(events::Js880Decoded{burst.frequency_hz, burst.snr_db,
-                                        std::move(burst.payload),
-                                        burst.is_final},
-                   capture_session);
+    if (produced > 0 && js8_80_enabled_.load(std::memory_order_acquire)) {
+      std::vector<float> chunk(rx_float_.begin(), rx_float_.begin() + produced);
+      {
+        std::lock_guard<std::mutex> lock(js8_80_mutex_);
+        if (js8_80_queue_.size() < 200) {
+          js8_80_queue_.push_back(std::move(chunk));
+        }
       }
+      js8_80_cv_.notify_one();
     }
 
     if (callbacks_.on_event && frames > 0) {
@@ -858,8 +860,12 @@ class Js8EngineImpl final : public Js8Engine {
           js8_80_enabled_.exchange(false, std::memory_order_acq_rel);
       active_submodes_.store(submodes & known, std::memory_order_release);
       if (was_enabled) {
-        std::lock_guard<std::mutex> lock(capture_mutex_);
-        js8_80_demodulator_.reset();
+        {
+          std::lock_guard<std::mutex> lock(js8_80_mutex_);
+          js8_80_queue_.clear();
+          js8_80_reset_requested_ = true;
+        }
+        js8_80_cv_.notify_one();
       }
     }
   }
@@ -912,7 +918,11 @@ class Js8EngineImpl final : public Js8Engine {
     }
   
   void set_js8_80_frequency(double audio_frequency_hz) override {
-    js8_80_demodulator_.set_watch_frequency(audio_frequency_hz);
+    {
+      std::lock_guard<std::mutex> lock(js8_80_mutex_);
+      js8_80_pending_freq_ = audio_frequency_hz;
+    }
+    js8_80_cv_.notify_one();
   }
   
   double js8_80_tx_duration_seconds() const override {
@@ -1008,6 +1018,12 @@ class Js8EngineImpl final : public Js8Engine {
       std::lock_guard<std::mutex> lock(spectrum_mutex_);
       spectrum_queue_.clear();
     }
+    {
+      std::lock_guard<std::mutex> lock(js8_80_mutex_);
+      js8_80_queue_.clear();
+      js8_80_reset_requested_ = true;
+    }
+    js8_80_cv_.notify_one();
     {
       std::lock_guard<std::mutex> lock(event_mutex_);
       event_queue_.clear();
@@ -1894,6 +1910,16 @@ class Js8EngineImpl final : public Js8Engine {
     spectrum_cv_.notify_one();
     if (spectrum_thread_.joinable()) spectrum_thread_.join();
   }
+  
+  void shutdown_js8_80_thread() {
+      {
+        std::lock_guard<std::mutex> lock(js8_80_mutex_);
+        js8_80_stop_ = true;
+        js8_80_queue_.clear();
+      }
+      js8_80_cv_.notify_one();
+      if (js8_80_thread_.joinable()) js8_80_thread_.join();
+    }
 
   // Carry forward any submode windows that were ready only in the snapshot
   // being replaced.
@@ -2191,6 +2217,47 @@ class Js8EngineImpl final : public Js8Engine {
     }
   }
 
+  void js8_80_loop() {
+    for (;;) {
+      std::vector<float> chunk;
+      std::optional<double> new_freq;
+      bool do_reset = false;
+      {
+        std::unique_lock<std::mutex> lock(js8_80_mutex_);
+        js8_80_cv_.wait(lock, [&] {
+          return js8_80_stop_ || js8_80_reset_requested_ ||
+                 js8_80_pending_freq_.has_value() || !js8_80_queue_.empty();
+        });
+        if (js8_80_stop_)
+          return;
+        do_reset = std::exchange(js8_80_reset_requested_, false);
+        new_freq = std::exchange(js8_80_pending_freq_, std::nullopt);
+        if (!js8_80_queue_.empty()) {
+          chunk = std::move(js8_80_queue_.front());
+          js8_80_queue_.pop_front();
+        }
+      }
+
+      if (do_reset) {
+        js8_80_demodulator_.reset();
+      }
+      if (new_freq) {
+        js8_80_demodulator_.set_watch_frequency(*new_freq);
+      }
+      if (!chunk.empty() && js8_80_enabled_.load(std::memory_order_acquire)) {
+        auto const session =
+            session_generation_.load(std::memory_order_acquire);
+        auto bursts = js8_80_demodulator_.process(chunk);
+        for (auto &burst : bursts) {
+          emit_event(events::Js880Decoded{burst.frequency_hz, burst.snr_db,
+                                          std::move(burst.payload),
+                                          burst.is_final},
+                     session);
+        }
+      }
+    }
+  }
+
   EngineConfig config_;
   EngineCallbacks callbacks_;
   EngineDependencies deps_;
@@ -2251,6 +2318,13 @@ class Js8EngineImpl final : public Js8Engine {
   tx::Modulator tx_modulator_;
   js8_80::Modulator js8_80_modulator_;
   js8_80::Demodulator js8_80_demodulator_;
+  std::thread js8_80_thread_;
+  std::mutex js8_80_mutex_;
+  std::condition_variable js8_80_cv_;
+  std::deque<std::vector<float>> js8_80_queue_;
+  std::optional<double> js8_80_pending_freq_;
+  bool js8_80_reset_requested_ = false;
+  bool js8_80_stop_ = false;
   bool tx_js8_80_ = false;
   dsp::Resampler tx_resampler_;
   std::vector<float> tx_float_;
