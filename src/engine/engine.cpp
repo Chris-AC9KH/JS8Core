@@ -640,13 +640,24 @@ class Js8EngineImpl final : public Js8Engine {
 
     if (produced > 0 && js8_80_enabled_.load(std::memory_order_acquire)) {
       std::vector<float> chunk(rx_float_.begin(), rx_float_.begin() + produced);
+      bool overflow = false;
       {
         std::lock_guard<std::mutex> lock(js8_80_mutex_);
-        if (js8_80_queue_.size() < 200) {
-          js8_80_queue_.push_back(std::move(chunk));
+        if (js8_80_queue_.size() >= kJs880MaxQueuedChunks) {
+          // Dropping audio mid-stream shifts every later symbol boundary, so
+          // a burst in progress cannot be recovered. Treat it as a gap:
+          // discard the backlog and make the demodulator resync.
+          js8_80_queue_.clear();
+          js8_80_reset_requested_ = true;
+          overflow = true;
         }
+        js8_80_queue_.push_back({std::move(chunk), capture_session});
       }
       js8_80_cv_.notify_one();
+      if (overflow) {
+        log_info("JS8 80 demodulator backlog overflow; resyncing",
+                 &deferred_logs);
+      }
     }
 
     if (produced > 0 && js8_80_worker_.is_enabled()) {
@@ -1924,14 +1935,14 @@ class Js8EngineImpl final : public Js8Engine {
   }
   
   void shutdown_js8_80_thread() {
-      {
-        std::lock_guard<std::mutex> lock(js8_80_mutex_);
-        js8_80_stop_ = true;
-        js8_80_queue_.clear();
-      }
-      js8_80_cv_.notify_one();
-      if (js8_80_thread_.joinable()) js8_80_thread_.join();
+    {
+      std::lock_guard<std::mutex> lock(js8_80_mutex_);
+      js8_80_stop_ = true;
+      js8_80_queue_.clear();
     }
+    js8_80_cv_.notify_one();
+    if (js8_80_thread_.joinable()) js8_80_thread_.join();
+  }
 
   // Carry forward any submode windows that were ready only in the snapshot
   // being replaced.
@@ -2231,7 +2242,7 @@ class Js8EngineImpl final : public Js8Engine {
 
   void js8_80_loop() {
     for (;;) {
-      std::vector<float> chunk;
+      Js880Chunk chunk;
       std::optional<double> new_freq;
       bool do_reset = false;
       {
@@ -2256,15 +2267,24 @@ class Js8EngineImpl final : public Js8Engine {
       if (new_freq) {
         js8_80_demodulator_.set_watch_frequency(*new_freq);
       }
-      if (!chunk.empty() && js8_80_enabled_.load(std::memory_order_acquire)) {
-        auto const session =
-            session_generation_.load(std::memory_order_acquire);
-        auto bursts = js8_80_demodulator_.process(chunk);
-        for (auto &burst : bursts) {
-          emit_event(events::Js880Decoded{burst.frequency_hz, burst.snr_db,
-                                          std::move(burst.payload),
-                                          burst.is_final},
-                     session);
+      // The session is the one the audio was captured in, not whatever is
+      // current when the chunk happens to be dequeued.
+      if (!chunk.samples.empty() &&
+          chunk.session == session_generation_.load(std::memory_order_acquire) &&
+          js8_80_enabled_.load(std::memory_order_acquire)) {
+        try {
+          auto bursts = js8_80_demodulator_.process(chunk.samples);
+          for (auto &burst : bursts) {
+            emit_event(events::Js880Decoded{burst.frequency_hz, burst.snr_db,
+                                            std::move(burst.payload),
+                                            burst.is_final},
+                       chunk.session);
+          }
+        } catch (...) {
+          // An escaping exception would terminate the process. Drop the
+          // demodulator state and resync on the next audio.
+          report_error("JS8 80 demodulator failed; resetting");
+          js8_80_demodulator_.reset();
         }
       }
     }
@@ -2333,7 +2353,12 @@ class Js8EngineImpl final : public Js8Engine {
   std::thread js8_80_thread_;
   std::mutex js8_80_mutex_;
   std::condition_variable js8_80_cv_;
-  std::deque<std::vector<float>> js8_80_queue_;
+  struct Js880Chunk {
+    std::vector<float> samples;
+    std::uint64_t session = 0;
+  };
+  static constexpr std::size_t kJs880MaxQueuedChunks = 200;
+  std::deque<Js880Chunk> js8_80_queue_;
   std::optional<double> js8_80_pending_freq_;
   bool js8_80_reset_requested_ = false;
   bool js8_80_stop_ = false;
