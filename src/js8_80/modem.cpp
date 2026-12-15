@@ -497,7 +497,9 @@ std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
         if (!decode_next_block(block_bytes, is_first, is_last, block_compressed,
                                block_snr)) {
           ++consecutive_bad_blocks_;
-          if (consecutive_bad_blocks_ > kMaxConsecutiveBadBlocks ||
+          bool const carrier_dropped = (block_snr < -21.0f);
+          if (carrier_dropped ||
+              consecutive_bad_blocks_ > kMaxConsecutiveBadBlocks ||
               assembled_payload_.empty()) {
             emit_current(true);
             state_ = State::SearchingRsid;
@@ -507,15 +509,16 @@ std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
             is_compressed_ = false;
             continue;
           }
-          if (!is_compressed_) {
-            constexpr std::string_view kMissing = " [?]     ";
-            assembled_payload_.insert(assembled_payload_.end(),
-                                      kMissing.begin(), kMissing.end());
-            emit_current(false);
-          }
           continue;
         }
 
+        if (consecutive_bad_blocks_ > 0 && !is_compressed_) {
+          constexpr std::string_view kMissing = " [?]     ";
+          for (int b = 0; b < consecutive_bad_blocks_; ++b) {
+            assembled_payload_.insert(assembled_payload_.end(),
+                                      kMissing.begin(), kMissing.end());
+          }
+        }
         consecutive_bad_blocks_ = 0;
 
         if (is_first) {
@@ -756,9 +759,10 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t> &out_bytes,
   constexpr std::size_t kBlockSamples = kLdpcDataSymbols * kSymbolSamples;
   std::array<std::array<float, kNumTones>, kLdpcDataSymbols> mag{};
   std::array<float, kLdpcDataSymbols> sym_peak{};
+  std::array<float, kLdpcDataSymbols> raw_sym_snr{};
 
-  double sig_power_sum = 0.0;
-  double noise_power_sum = 0.0;
+  double raw_sig_power_sum = 0.0;
+  double raw_noise_power_sum = 0.0;
 
   for (int sym = 0; sym < kLdpcDataSymbols; ++sym) {
     std::size_t const sym_start =
@@ -787,8 +791,10 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t> &out_bytes,
 
     sym_peak[sym] = best_mag;
     float const sig_p = best_mag * best_mag;
-    sig_power_sum += sig_p;
-    noise_power_sum += std::max(1e-9f, (total_power - sig_p) / 7.0f);
+    float const noise_p = std::max(1e-9f, (total_power - sig_p) / 7.0f);
+    float const sym_ratio = sig_p / noise_p;
+    raw_sym_snr[sym] = static_cast<float>(
+        10.0 * std::log10(std::max(1e-6f, sym_ratio - 1.0f)) - 23.98);
 
     // Confidence-gated decision-directed AFC update (+/- kMaxAfcOffsetHz).
     float const mean_other_mag = std::max(
@@ -803,6 +809,9 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t> &out_bytes,
       }
     }
   }
+
+  // Keep unblanked magnitudes for unbiased post-FEC SNR measurement.
+  auto const raw_mag = mag;
 
   // Impulse / static-crash blanker: clamp outlier symbol peaks to 3.5x the
   // block median so QRN spikes act as neutral erasures without clipping weak
@@ -881,8 +890,23 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t> &out_bytes,
   buffer_.erase(buffer_.begin(),
                 buffer_.begin() + static_cast<std::ptrdiff_t>(kBlockSamples));
   buffer_origin_ += kBlockSamples;
+  
+  if (hard_errors < 0 || !decoder::crc_ok(payload_bits)) {
+    std::nth_element(raw_sym_snr.begin(),
+                     raw_sym_snr.begin() + (kLdpcDataSymbols / 2),
+                     raw_sym_snr.end());
+    block_snr = raw_sym_snr[kLdpcDataSymbols / 2];
+    locked_base_hz_ = prev_base_hz;
+    return false;
+  }
 
   if (hard_errors < 0 || !decoder::crc_ok(payload_bits)) {
+    // Report raw argmax SNR on failed blocks so the caller can distinguish
+    // an unkeyed carrier drop from a mid-message QSB fade.
+    double const raw_snr_in_bin =
+        raw_sig_power_sum / std::max(1e-9, raw_noise_power_sum);
+    block_snr = static_cast<float>(
+        10.0 * std::log10(std::max(1e-6, raw_snr_in_bin - 1.0)) - 23.98);
     locked_base_hz_ = prev_base_hz;
     return false;
   }
@@ -900,10 +924,28 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t> &out_bytes,
   is_last = (flags & 0x02u) != 0;
   is_compressed = (flags & 0x04u) != 0;
 
-  // Convert in-band tone SNR to standard 2500 Hz reference bandwidth.
+  // Measure SNR tones from codeword_bits
+  double sig_power_sum = 0.0;
+  double noise_power_sum = 0.0;
+  for (int sym = 0; sym < kLdpcDataSymbols; ++sym) {
+    int const true_tone = (codeword_bits[3 * sym] << 2) |
+                          (codeword_bits[3 * sym + 1] << 1) |
+                          codeword_bits[3 * sym + 2];
+    double total_p = 0.0;
+    for (int t = 0; t < kNumTones; ++t) {
+      total_p += static_cast<double>(raw_mag[sym][t]) * raw_mag[sym][t];
+    }
+    double const sig_p = static_cast<double>(raw_mag[sym][true_tone]) *
+                         raw_mag[sym][true_tone];
+    sig_power_sum += sig_p;
+    noise_power_sum += std::max(1e-9, (total_p - sig_p) / 7.0);
+  }
+
+  // Convert 10 Hz bin SNR to WSJT-X/JS8Call method. This will make it look like
+  // we can decode at impossible SNR since most people don't know the difference.
   double const snr_in_bin = sig_power_sum / std::max(1e-9, noise_power_sum);
   block_snr = static_cast<float>(
-      10.0 * std::log10(std::max(1e-6, snr_in_bin - 1.0)) - 24.0);
+      10.0 * std::log10(std::max(1e-6, snr_in_bin - 1.0)) - 23.98);
   return true;
 }
 
