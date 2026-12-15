@@ -761,9 +761,6 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t> &out_bytes,
   std::array<float, kLdpcDataSymbols> sym_peak{};
   std::array<float, kLdpcDataSymbols> raw_sym_snr{};
 
-  double raw_sig_power_sum = 0.0;
-  double raw_noise_power_sum = 0.0;
-
   for (int sym = 0; sym < kLdpcDataSymbols; ++sym) {
     std::size_t const sym_start =
         static_cast<std::size_t>(sym * kSymbolSamples);
@@ -890,23 +887,16 @@ bool Demodulator::decode_next_block(std::vector<std::uint8_t> &out_bytes,
   buffer_.erase(buffer_.begin(),
                 buffer_.begin() + static_cast<std::ptrdiff_t>(kBlockSamples));
   buffer_origin_ += kBlockSamples;
-  
+
   if (hard_errors < 0 || !decoder::crc_ok(payload_bits)) {
+    // Report the median per-symbol argmax SNR on failed blocks so the caller
+    // can distinguish an unkeyed carrier drop from a mid-message QSB fade.
+    // Same 2500 Hz-referenced scale as successful blocks (see carrier_dropped
+    // threshold in Demodulator::process).
     std::nth_element(raw_sym_snr.begin(),
                      raw_sym_snr.begin() + (kLdpcDataSymbols / 2),
                      raw_sym_snr.end());
     block_snr = raw_sym_snr[kLdpcDataSymbols / 2];
-    locked_base_hz_ = prev_base_hz;
-    return false;
-  }
-
-  if (hard_errors < 0 || !decoder::crc_ok(payload_bits)) {
-    // Report raw argmax SNR on failed blocks so the caller can distinguish
-    // an unkeyed carrier drop from a mid-message QSB fade.
-    double const raw_snr_in_bin =
-        raw_sig_power_sum / std::max(1e-9, raw_noise_power_sum);
-    block_snr = static_cast<float>(
-        10.0 * std::log10(std::max(1e-6, raw_snr_in_bin - 1.0)) - 23.98);
     locked_base_hz_ = prev_base_hz;
     return false;
   }
