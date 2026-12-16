@@ -7,7 +7,11 @@
 
 namespace js8core::protocol {
 
-enum class SubmodeId { A, B, C, E, I };
+enum class SubmodeId { A, B, E };
+
+// Bitmask flag passed to Js8Engine::set_submodes() / EngineConfig::submodes
+// to activate asynchronous JS8 80 mode exclusively against slotted modes.
+inline constexpr int kSubmodeMaskJs880 = 1 << 3;  // 0x08
 
 struct Submode {
   SubmodeId id;

@@ -42,9 +42,7 @@ DecodeParams params_for(SubmodeId id, int count) {
   switch (id) {
     case SubmodeId::A: params.kszA = count; break;
     case SubmodeId::B: params.kszB = count; break;
-    case SubmodeId::C: params.kszC = count; break;
     case SubmodeId::E: params.kszE = count; break;
-    case SubmodeId::I: params.kszI = count; break;
   }
   return params;
 }

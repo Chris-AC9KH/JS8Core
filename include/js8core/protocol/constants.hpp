@@ -18,16 +18,8 @@ inline constexpr int kJs8bSymbolSamples = 1200;
 inline constexpr int kJs8bTxSeconds = 10;
 inline constexpr int kJs8bStartDelayMs = 200;
 
-inline constexpr int kJs8cSymbolSamples = 600;
-inline constexpr int kJs8cTxSeconds = 6;
-inline constexpr int kJs8cStartDelayMs = 100;
-
 inline constexpr int kJs8eSymbolSamples = 3840;
 inline constexpr int kJs8eTxSeconds = 30;
 inline constexpr int kJs8eStartDelayMs = 500;
-
-inline constexpr int kJs8iSymbolSamples = 384;
-inline constexpr int kJs8iTxSeconds = 4;
-inline constexpr int kJs8iStartDelayMs = 100;
 
 }  // namespace js8core::protocol

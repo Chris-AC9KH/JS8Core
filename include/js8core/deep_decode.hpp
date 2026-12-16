@@ -17,7 +17,7 @@ struct DeepSubmodeStats {
 struct DeepDecodeResult {
   DeepCompletion status = DeepCompletion::InvalidInput;
   std::vector<events::Decoded> frames;
-  std::array<DeepSubmodeStats, 5> submodes;
+  std::array<DeepSubmodeStats, 3> submodes;
   std::chrono::microseconds elapsed{};
 };
 

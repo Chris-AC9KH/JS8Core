@@ -34,6 +34,9 @@
 #include "js8core/protocol/submode.hpp"
 #include "js8core/protocol/varicode.hpp"
 #include "js8core/tx/modulator.hpp"
+// JS8 80 modem
+#include "js8core/js8_80/demod_worker.hpp"
+#include "js8core/js8_80/modem.hpp"
 
 #include "clock_math.hpp"
 
@@ -58,11 +61,9 @@ struct DecodeWindowFields {
 };
 
 constexpr std::array kDecodeWindows{
-    DecodeWindowFields{&DecodeParams::kposA, &DecodeParams::kszA},
-    DecodeWindowFields{&DecodeParams::kposB, &DecodeParams::kszB},
-    DecodeWindowFields{&DecodeParams::kposC, &DecodeParams::kszC},
-    DecodeWindowFields{&DecodeParams::kposE, &DecodeParams::kszE},
-    DecodeWindowFields{&DecodeParams::kposI, &DecodeParams::kszI},
+  DecodeWindowFields{&DecodeParams::kposA, &DecodeParams::kszA},
+  DecodeWindowFields{&DecodeParams::kposB, &DecodeParams::kszB},
+  DecodeWindowFields{&DecodeParams::kposE, &DecodeParams::kszE},
 };
 
 // AudioOutput::stop() may join the rendering thread. If a host on_log callback
@@ -81,9 +82,7 @@ std::optional<protocol::Submode> submode_for_value(int value) {
   switch (value) {
     case 0: return protocol::find(SubmodeId::A);
     case 1: return protocol::find(SubmodeId::B);
-    case 2: return protocol::find(SubmodeId::C);
     case 4: return protocol::find(SubmodeId::E);
-    case 8: return protocol::find(SubmodeId::I);
     default: return protocol::find(SubmodeId::A);
   }
 }
@@ -209,7 +208,18 @@ class Js8EngineImpl final : public Js8Engine {
   Js8EngineImpl(EngineConfig config, EngineCallbacks callbacks, EngineDependencies deps)
       : config_(std::move(config)),
         callbacks_(std::move(callbacks)),
-        deps_(deps) {
+        deps_(deps),
+        js8_80_worker_({
+            [this](js8_80::DecodedBurst&& burst, std::uint64_t session) {
+              emit_event(events::Js880Decoded{burst.frequency_hz, burst.snr_db,
+                                              std::move(burst.payload),
+                                              burst.is_final},
+                         session);
+            },
+            [this](std::string_view msg) { report_error(msg); },
+            [this](std::string_view msg) { log_info(msg); },
+            [this]() { return session_generation_.load(std::memory_order_acquire); },
+        }) {
     config_.optional_decode_budget_ms = std::clamp(config_.optional_decode_budget_ms, 0, 10000);
     config_.enhanced_decode_budget_ms = std::clamp(config_.enhanced_decode_budget_ms, 0, 10000);
     config_.deep_decode_budget_ms = std::clamp(config_.deep_decode_budget_ms, 0, 10000);
@@ -267,7 +277,7 @@ class Js8EngineImpl final : public Js8Engine {
     align_ring(aligned_now());
 
     if (config_.submodes == 0) config_.submodes = default_submode_mask();
-    active_submodes_.store(config_.submodes);
+    set_submodes(config_.submodes);
 
     build_slot_plans();
     start_decode_thread();
@@ -614,7 +624,7 @@ class Js8EngineImpl final : public Js8Engine {
       produced = rx_float_.size();
       rx_pending_.clear();
     }
-
+    
     if (produced > 0) {
       std::size_t const size = ring_.samples.size();
       std::size_t cursor = static_cast<std::size_t>(ring_.params.kin);
@@ -624,6 +634,13 @@ class Js8EngineImpl final : public Js8Engine {
       }
       ring_.params.kin = static_cast<int>((cursor + produced) % size);
       total_frames_ += static_cast<int>(produced);
+    }
+
+    if (produced > 0 && js8_80_worker_.is_enabled()) {
+      if (!js8_80_worker_.submit_samples({rx_float_.data(), produced}, capture_session)) {
+        log_info("JS8 80 demodulator backlog overflow; resyncing",
+                 &deferred_logs);
+      }
     }
 
     if (callbacks_.on_event && frames > 0) {
@@ -805,6 +822,8 @@ class Js8EngineImpl final : public Js8Engine {
     {
       std::lock_guard<std::mutex> lock(tx_mutex_);
       tx_modulator_.stop();
+      js8_80_modulator_.stop();
+      tx_js8_80_ = false;
       tx_resampler_.reset();
     }
     if (deps_.rig) request_ptt(false);
@@ -835,13 +854,17 @@ class Js8EngineImpl final : public Js8Engine {
   }
 
   void set_submodes(int submodes) override {
-    constexpr int known =
-        (1 << static_cast<int>(SubmodeId::A)) |
-        (1 << static_cast<int>(SubmodeId::B)) |
-        (1 << static_cast<int>(SubmodeId::C)) |
-        (1 << static_cast<int>(SubmodeId::E)) |
-        (1 << static_cast<int>(SubmodeId::I));
-    active_submodes_.store(submodes & known);
+    constexpr int known = (1 << static_cast<int>(SubmodeId::A)) |
+                          (1 << static_cast<int>(SubmodeId::B)) |
+                          (1 << static_cast<int>(SubmodeId::E));
+    bool const enable_80 = (submodes & protocol::kSubmodeMaskJs880) != 0;
+    if (enable_80) {
+      active_submodes_.store(0, std::memory_order_release);
+      js8_80_worker_.set_enabled(true);
+    } else {
+      js8_80_worker_.set_enabled(false);
+      active_submodes_.store(submodes & known, std::memory_order_release);
+    }
   }
 
   void set_sync_stats(bool enabled) override { sync_stats_.store(enabled); }
@@ -861,6 +884,43 @@ class Js8EngineImpl final : public Js8Engine {
                     static_cast<long long>(drift_ms));
       log_info(message);
     }
+  }
+
+  // JS8 80 modem
+  bool transmit_js8_80(std::span<const std::uint8_t> payload,
+                       double audio_frequency_hz,
+                       double tx_delay_s) override {
+    std::lock_guard<std::recursive_mutex> guard(tx_lifecycle_mutex_);
+    if (tx_output_stopping_ || tx_shutdown_pending_.load() || !tx_permitted() || payload.empty()) {
+      return false;
+    }
+    {
+      std::lock_guard<std::mutex> lock(tx_mutex_);
+      tx_queue_.clear();
+      tx_current_.reset();
+      tx_settings_.audio_frequency_hz = audio_frequency_hz;
+      tx_settings_.tx_delay_s = tx_delay_s;
+      tx_settings_.tuning = false;
+      tx_js8_80_ = true;
+      reset_tx_playback_locked(true);
+      tx_modulator_.stop();
+      tx_resampler_.reset();
+      js8_80_modulator_.start(payload, audio_frequency_hz, tx_delay_s);
+    }
+    if (!start_tx_output()) {
+      stop_transmit();
+      return false;
+    }
+      return true;
+    }
+  
+  void set_js8_80_frequency(double audio_frequency_hz) override {
+    js8_80_worker_.set_frequency(audio_frequency_hz);
+  }
+  
+  double js8_80_tx_duration_seconds() const override {
+    std::lock_guard<std::mutex> lock(tx_mutex_);
+    return js8_80_modulator_.duration_seconds();
   }
 
   std::int64_t time_drift_ms() const override { return time_drift_ms_.load(); }
@@ -951,6 +1011,7 @@ class Js8EngineImpl final : public Js8Engine {
       std::lock_guard<std::mutex> lock(spectrum_mutex_);
       spectrum_queue_.clear();
     }
+    js8_80_worker_.reset();
     {
       std::lock_guard<std::mutex> lock(event_mutex_);
       event_queue_.clear();
@@ -1063,10 +1124,6 @@ class Js8EngineImpl final : public Js8Engine {
       int required = mode.symbol_samples * protocol::kJs8NumSymbols +
                      static_cast<int>((0.5 + mode.start_delay_ms / 1000.0) * kCaptureRate);
       int retry = period;
-      if (mode.id == SubmodeId::C) {
-        required = mode.symbol_samples * protocol::kJs8NumSymbols;
-        retry = kTurboRetryFrames;
-      }
 
       slots_.push_back(SlotPlan{mode.id, period, required, retry, -1, -1, -1});
 
@@ -1087,9 +1144,7 @@ class Js8EngineImpl final : public Js8Engine {
     switch (id) {
       case SubmodeId::A: ring_.params.kposA = start; ring_.params.kszA = size; break;
       case SubmodeId::B: ring_.params.kposB = start; ring_.params.kszB = size; break;
-      case SubmodeId::C: ring_.params.kposC = start; ring_.params.kszC = size; break;
       case SubmodeId::E: ring_.params.kposE = start; ring_.params.kszE = size; break;
-      case SubmodeId::I: ring_.params.kposI = start; ring_.params.kszI = size; break;
     }
   }
 
@@ -1327,6 +1382,16 @@ class Js8EngineImpl final : public Js8Engine {
                               std::size_t output_frame,
                               std::optional<std::size_t>& final_source_frame,
                               std::string_view& error) {
+    if (tx_js8_80_) {
+      if (!tx_ready_.load()) return 0.0f;
+      float const sample = js8_80_modulator_.next_sample();
+      if (js8_80_modulator_.is_idle()) {
+        tx_js8_80_ = false;
+        tx_draining_ = true;
+        final_source_frame = output_frame;
+      }
+      return sample;
+    }
     if (!tx_active_.load() || tx_draining_) return 0.0f;
     if (tx_settings_.tuning)
       return tx_ready_.load() ? tx_modulator_.next_sample() : 0.0f;
@@ -1469,9 +1534,8 @@ class Js8EngineImpl final : public Js8Engine {
     const auto mode = submode_for_value(decoded.mode);
     if (!mode) return static_cast<int>(drift_ms);
 
-    // These are the decoder's five timestamp origins in SubmodeId order.
-    const std::array<int, 5> origins{
-        params.kposA, params.kposB, params.kposC, params.kposE, params.kposI};
+    // These are the decoder's three timestamp origins in SubmodeId order.
+    const std::array<int, 3> origins{params.kposA, params.kposB, params.kposE};
     const int origin = origins.at(static_cast<std::size_t>(mode->id));
     return detail::slot_clock::suggested_drift_ms(
         drift_ms, origin, kCaptureRate,
@@ -2183,11 +2247,14 @@ class Js8EngineImpl final : public Js8Engine {
   std::atomic<bool> tx_shutdown_pending_{false};
   bool tx_shutdown_requested_ = false;
   bool tx_shutdown_stopping_ = false;
-  std::mutex tx_mutex_;
+  mutable std::mutex tx_mutex_;
   std::deque<TxFrame> tx_queue_;
   std::optional<TxFrame> tx_current_;
   TxSettings tx_settings_{};
   tx::Modulator tx_modulator_;
+  js8_80::Modulator js8_80_modulator_;
+  js8_80::DemodWorker js8_80_worker_;
+  bool tx_js8_80_ = false;
   dsp::Resampler tx_resampler_;
   std::vector<float> tx_float_;
   int tx_log_counter_ = 0;

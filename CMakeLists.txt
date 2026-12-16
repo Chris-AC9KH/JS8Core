@@ -48,6 +48,8 @@ add_library(js8core STATIC
   src/dsp/flatten.cpp
   src/dsp/resampler.cpp
   src/tx/modulator.cpp
+  src/js8_80/demod_worker.cpp
+  src/js8_80/modem.cpp
   src/protocol/submode.cpp
   src/protocol/costas.cpp
   src/protocol/constants.cpp

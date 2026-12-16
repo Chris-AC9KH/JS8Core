@@ -26,14 +26,10 @@ struct DecodeParams {
   int kin = 0;
   int kposA = 0;
   int kposB = 0;
-  int kposC = 0;
   int kposE = 0;
-  int kposI = 0;
   int kszA = 0;
   int kszB = 0;
-  int kszC = 0;
   int kszE = 0;
-  int kszI = 0;
   int nsubmodes = 0;
   SymbolTracking symbol_tracking = SymbolTracking::Both;
   // Enabled by default; requires Both tracking and two valid fitted components.
@@ -121,15 +117,11 @@ struct DecodeState {
   // non-null entry receives a copy of the final residual audio window
   // (decode window only, after ordinary subtraction and tracked SIC) produced
   // by the corresponding submode decoder. Entries are indexed in protocol
-  // slot order (A, B, C, E, I). Null entries preserve existing behavior with
-  // no overhead.
-  std::array<std::vector<float>*, 5> residual_out{};
-  // Optional per-frame full-rate timing observations for tests and benchmarks.
-  // Entries are indexed in protocol slot order (A, B, C, E, I), matching
-  // residual_out. Null entries add no records.
-  std::array<std::vector<SicTimingRecord>*, 5> sic_timing_out{};
-  // Successfully rebuilt alternate residual, in the same slot order as residual_out.
-  std::array<std::vector<float>*, 5> alternate_residual_out{};
+  // slot order
+  std::array<std::vector<float>*, 3> residual_out{};
+  std::array<std::vector<SicTimingRecord>*, 3> sic_timing_out{};
+  std::array<std::vector<float>*, 3> alternate_residual_out{};
+
 };
 
 struct SpectrumState {

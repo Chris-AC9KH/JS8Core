@@ -72,9 +72,9 @@ struct StageTimer {
 struct dec_data {
   std::span<std::int16_t const> samples;
   DecodeParams const& params;
-  std::array<std::vector<float>*, 5> residual_out{};
-  std::array<std::vector<SicTimingRecord>*, 5> sic_timing_out{};
-  std::array<std::vector<float>*, 5> alternate_residual_out{};
+  std::array<std::vector<float>*, 3> residual_out{};
+  std::array<std::vector<SicTimingRecord>*, 3> sic_timing_out{};
+  std::array<std::vector<float>*, 3> alternate_residual_out{};
   PrimaryDecodeResult* primary = nullptr;
   bool detailed_diagnostics = false;
 };
@@ -2867,16 +2867,14 @@ namespace {
 struct DecoderScratch {
   std::unique_ptr<ChannelDecoder<ProfileA>> a;
   std::unique_ptr<ChannelDecoder<ProfileB>> b;
-  std::unique_ptr<ChannelDecoder<ProfileC>> c;
   std::unique_ptr<ChannelDecoder<ProfileE>> e;
-  std::unique_ptr<ChannelDecoder<ProfileI>> i;
   bool in_use = false;
 
   template <typename Run>
   bool run_recovery(DecodeParams const& params, Run const& run) {
-    return run(i, params.kposI, params.kszI, 4) &&
-        run(e, params.kposE, params.kszE, 3) && run(c, params.kposC, params.kszC, 2) &&
-        run(b, params.kposB, params.kszB, 1) && run(a, params.kposA, params.kszA, 0);
+    return run(e, params.kposE, params.kszE, 2) &&
+           run(b, params.kposB, params.kszB, 1) &&
+           run(a, params.kposA, params.kszA, 0);
   }
 };
 
@@ -2906,7 +2904,7 @@ std::size_t run_decode(dec_data const& state,
   DecoderScratch nested;
   auto& scratch = cached.in_use ? nested : cached;
   ScratchUse use{scratch.in_use};
-  auto& [decoder_a, decoder_b, decoder_c, decoder_e, decoder_i, in_use] = scratch;
+  auto& [decoder_a, decoder_b, decoder_e, in_use] = scratch;
 
   std::vector<events::Decoded> established;
   std::vector<events::Decoded> alternate_reports;
@@ -2943,8 +2941,8 @@ std::size_t run_decode(dec_data const& state,
     };
   }
 
-  std::array<AcquisitionWindow, 5> acquisition;
-  std::array<AlternateSicWindow, 5> alternate;
+  std::array<AcquisitionWindow, 3> acquisition;
+  std::array<AlternateSicWindow, 3> alternate;
   auto run = [&](auto& decoder, int position, int size, DeepSyncWindow& deferred,
                  IterativeWindow& iterative, std::size_t mode_index) {
     using Decoder =
@@ -2960,24 +2958,16 @@ std::size_t run_decode(dec_data const& state,
 
   int const submodes = state.params.nsubmodes;
   std::size_t total = 0;
-  DeepSyncWindow deep_a, deep_b, deep_c, deep_e, deep_i;
-  std::array<IterativeWindow, 5> iterative;
+  DeepSyncWindow deep_a, deep_b, deep_e;
+  std::array<IterativeWindow, 3> iterative;
   iterative[0].stats.mode = ProfileA::event_mode;
   iterative[1].stats.mode = ProfileB::event_mode;
-  iterative[2].stats.mode = ProfileC::event_mode;
-  iterative[3].stats.mode = ProfileE::event_mode;
-  iterative[4].stats.mode = ProfileI::event_mode;
+  iterative[2].stats.mode = ProfileE::event_mode;
 
   emit(events::DecodeStarted{submodes});
 
-  if ((submodes & (1 << ProfileI::bit_index)) != 0) {
-    total += run(decoder_i, state.params.kposI, state.params.kszI, deep_i, iterative[4], 4);
-  }
   if ((submodes & (1 << ProfileE::bit_index)) != 0) {
-    total += run(decoder_e, state.params.kposE, state.params.kszE, deep_e, iterative[3], 3);
-  }
-  if ((submodes & (1 << ProfileC::bit_index)) != 0) {
-    total += run(decoder_c, state.params.kposC, state.params.kszC, deep_c, iterative[2], 2);
+    total += run(decoder_e, state.params.kposE, state.params.kszE, deep_e, iterative[2], 2);
   }
   if ((submodes & (1 << ProfileB::bit_index)) != 0) {
     total += run(decoder_b, state.params.kposB, state.params.kszB, deep_b, iterative[1], 1);
@@ -2992,9 +2982,7 @@ std::size_t run_decode(dec_data const& state,
     auto finish = [&](auto& decoder, DeepSyncWindow& window) {
       if (window.count > 0) total += decoder->deep_sync(state, window, emit, control);
     };
-    finish(decoder_i, deep_i);
     finish(decoder_e, deep_e);
-    finish(decoder_c, deep_c);
     finish(decoder_b, deep_b);
     finish(decoder_a, deep_a);
   }
@@ -3004,9 +2992,7 @@ std::size_t run_decode(dec_data const& state,
       if (!window.candidates.empty())
         total += decoder->iterative_recovery(state, window, established, emit, control);
     };
-    finish(decoder_i, iterative[4]);
-    finish(decoder_e, iterative[3]);
-    finish(decoder_c, iterative[2]);
+    finish(decoder_e, iterative[2]);
     finish(decoder_b, iterative[1]);
     finish(decoder_a, iterative[0]);
   }
@@ -3018,9 +3004,7 @@ std::size_t run_decode(dec_data const& state,
       if (!window.extra.empty())
         total += decoder->recover_acquisition(state, window, acquisition_reports, emit, control);
     };
-    finish(decoder_i, 4);
-    finish(decoder_e, 3);
-    finish(decoder_c, 2);
+    finish(decoder_e, 2);
     finish(decoder_b, 1);
     finish(decoder_a, 0);
   }
@@ -3030,9 +3014,7 @@ std::size_t run_decode(dec_data const& state,
       if (window.count > 0)
         total += decoder->recover_alternate(state, window, alternate_reports, emit, control);
     };
-    finish(decoder_i, 4);
-    finish(decoder_e, 3);
-    finish(decoder_c, 2);
+    finish(decoder_e, 2);
     finish(decoder_b, 1);
     finish(decoder_a, 0);
   }
@@ -3058,18 +3040,14 @@ std::size_t run_decode(dec_data const& state,
   };
   collect_sic(decoder_a, 0, ProfileA::bit_index);
   collect_sic(decoder_b, 1, ProfileB::bit_index);
-  collect_sic(decoder_c, 2, ProfileC::bit_index);
-  collect_sic(decoder_e, 3, ProfileE::bit_index);
-  collect_sic(decoder_i, 4, ProfileI::bit_index);
+  collect_sic(decoder_e, 2, ProfileE::bit_index);
   auto collect_timing = [&](auto& decoder, std::size_t i, int bit) {
     if (decoder && (submodes & (1 << bit)) != 0)
       finished.sample_accurate_sic[i] = decoder->sic_timing_stats();
   };
   collect_timing(decoder_a, 0, ProfileA::bit_index);
   collect_timing(decoder_b, 1, ProfileB::bit_index);
-  collect_timing(decoder_c, 2, ProfileC::bit_index);
-  collect_timing(decoder_e, 3, ProfileE::bit_index);
-  collect_timing(decoder_i, 4, ProfileI::bit_index);
+  collect_timing(decoder_e, 2, ProfileE::bit_index);
   emit(finished);
   return total;
 }
@@ -3086,15 +3064,14 @@ std::shared_ptr<DecodeSnapshot const> DecodeSnapshot::create(
     std::vector<std::int16_t> samples, DecodeParams params,
     DecodeCaptureIdentity identity, std::int64_t drift_ms) {
   if (samples.size() > max_samples ||
-      (params.nsubmodes & ~31) != 0 ||
+      (params.nsubmodes & ~7) != 0 ||
       identity.first_sample < std::numeric_limits<std::int64_t>::min() +
           static_cast<std::int64_t>(max_samples) ||
       identity.first_sample > std::numeric_limits<std::int64_t>::max() -
           static_cast<std::int64_t>(samples.size())) return {};
-  std::array const starts{params.kposA, params.kposB, params.kposC, params.kposE, params.kposI};
-  std::array const sizes{params.kszA, params.kszB, params.kszC, params.kszE, params.kszI};
-  constexpr std::array max_sizes{ProfileA::nmax, ProfileB::nmax, ProfileC::nmax,
-                                ProfileE::nmax, ProfileI::nmax};
+  std::array const starts{params.kposA, params.kposB, params.kposE};
+  std::array const sizes{params.kszA, params.kszB, params.kszE};
+  constexpr std::array max_sizes{ProfileA::nmax, ProfileB::nmax, ProfileE::nmax};
   for (std::size_t i = 0; i < starts.size(); ++i) {
     if (!(params.nsubmodes & (1 << i))) continue;
     auto const end = static_cast<std::int64_t>(starts[i]) + sizes[i];
@@ -3134,7 +3111,7 @@ EnhancedDecodeResult recover_enhanced(PrimaryDecodeResult const& primary,
     std::function<void(events::Decoded const&)> emit, DecodeControl const& requested) {
   EnhancedDecodeResult result;
   if (primary.status != PrimaryCompletion::Complete || !primary.snapshot ||
-      primary.frames.size() > 5 * (3 * kMaxCandidates + 32) ||
+      primary.frames.size() > 3 * (3 * kMaxCandidates + 32) ||
       !decoder::valid_ldpc_damping(primary.snapshot->params().ldpc_damping)) return result;
 
   auto const start = DecodeClock::now();
@@ -3180,11 +3157,11 @@ DeepDecodeResult recover_deep(PrimaryDecodeResult const& primary, EnhancedDecode
     std::function<void(events::Decoded const&)> emit, DecodeControl const& requested) {
   DeepDecodeResult result;
   if (primary.status != PrimaryCompletion::Complete || !primary.snapshot ||
-      primary.frames.size() > 5 * (3 * kMaxCandidates + 32) ||
+      primary.frames.size() > 3 * (3 * kMaxCandidates + 32) ||
       !decoder::valid_ldpc_damping(primary.snapshot->params().ldpc_damping) ||
       (enhanced && (enhanced->snapshot != primary.snapshot ||
                     enhanced->status == EnhancedCompletion::InvalidInput ||
-                    enhanced->frames.size() > 5 * PrimarySubmodeResult::candidate_limit)))
+                    enhanced->frames.size() > 3 * PrimarySubmodeResult::candidate_limit)))
     return result;
 
   auto const start = DecodeClock::now();

@@ -193,17 +193,11 @@ struct DecodeFinished {
   std::size_t tracked_cancellations = 0;
   bool optional_work_skipped = false;
   bool canceled = false;
-  std::array<IterativeDemappingStats, 5> iterative_demapping{};
-  // Normal, Fast, Turbo, Slow, Ultra. Counts primary candidates across SIC passes.
-  std::array<CandidateAcquisitionStats, 5> candidate_acquisition{};
-  // Normal, Fast, Turbo, Slow, Ultra. Ordinary subtraction filtering counts
-  // and the selected filter length. Slots whose submode did not run keep
-  // mode = -1 and zero counts.
-  std::array<SicFilterStats, 5> sic_filter{};
-  // Normal, Fast, Turbo, Slow, Ultra. Full-rate timing refinement counters.
-  // Slots whose submode did not run keep mode = -1 and zero counts.
-  std::array<SampleAccurateSicStats, 5> sample_accurate_sic{};
-  std::array<AlternateSicStats, 5> alternate_sic{};
+  std::array<IterativeDemappingStats, 3> iterative_demapping{};
+  std::array<CandidateAcquisitionStats, 3> candidate_acquisition{};
+  std::array<SicFilterStats, 3> sic_filter{};
+  std::array<SampleAccurateSicStats, 3> sample_accurate_sic{};
+  std::array<AlternateSicStats, 3> alternate_sic{};
   std::optional<PrimarySchedulingStats> primary_scheduling;
 };
 
@@ -215,7 +209,15 @@ struct Spectrum {
   float peak_db = 0.0f;
 };
 
-using Variant = std::variant<DecodeStarted, SyncStart, SyncState, Decoded, DecodeFinished, Spectrum>;
+// JS8 80 modem
+struct Js880Decoded {
+  float frequency_hz = 0.0f;
+  float snr_db = 0.0f;
+  std::vector<std::uint8_t> payload;
+  bool is_final = true;
+};
+
+using Variant = std::variant<DecodeStarted, SyncStart, SyncState, Decoded, DecodeFinished, Spectrum, Js880Decoded>;
 
 }  // namespace events
 
@@ -365,6 +367,12 @@ public:
   // value takes effect at the next captured buffer.
   virtual void set_time_drift_ms(std::int64_t drift_ms) = 0;
   virtual std::int64_t time_drift_ms() const = 0;
+    
+  virtual bool transmit_js8_80(std::span<const std::uint8_t> payload,
+                               double audio_frequency_hz,
+                               double tx_delay_s = 0.0) = 0;
+  virtual void set_js8_80_frequency(double audio_frequency_hz) = 0;
+  virtual double js8_80_tx_duration_seconds() const = 0;
 };
 
 std::unique_ptr<Js8Engine> make_engine(EngineConfig const& config,
