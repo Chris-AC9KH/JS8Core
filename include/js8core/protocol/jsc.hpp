@@ -25,6 +25,10 @@ Codeword codeword(std::uint32_t index, bool separate, std::uint32_t bytesize, st
 std::vector<CodewordPair> compress(std::string const& text);
 std::string decompress(Codeword const& bits);
 
+// Mixed-case JSC codec for JS8 80 (reserves indices 0..2 for 5-bit case shifts)
+std::vector<CodewordPair> compress_mixed_case(std::string const& text);
+std::string decompress_mixed_case(Codeword const& bits);
+
 bool exists(std::string const& w, std::uint32_t* pIndex);
 std::uint32_t lookup(std::string const& w, bool* ok);
 std::uint32_t lookup(const char* b, bool* ok);
