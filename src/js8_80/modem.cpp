@@ -156,30 +156,34 @@ void Modulator::start(std::span<const std::uint8_t> payload,
   bool use_jsc = false;
   std::vector<std::uint8_t> framed;
   if (!payload.empty()) {
-    std::string upper_text;
-    upper_text.reserve(payload.size());
+    std::string orig_text;
+    orig_text.reserve(payload.size());
     bool ascii_ok = true;
-    for (std::uint8_t b : payload) {
-      if (b < 0x20 || b > 0x7E) {
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+      std::uint8_t const b = payload[i];
+      if (b == '\r') {
+        if (i + 1 < payload.size() && payload[i + 1] == '\n') {
+          ++i;  // collapse \r\n into a single \n
+        }
+        orig_text.push_back('\n');
+        continue;
+      }
+      if ((b < 0x20 && b != '\n') || b > 0x7E) {
         ascii_ok = false;
         break;
       }
-      char c = static_cast<char>(b);
-      if (c >= 'a' && c <= 'z')
-        c = static_cast<char>(c - ('a' - 'A'));
-      upper_text.push_back(c);
+      orig_text.push_back(static_cast<char>(b));
     }
 
     if (ascii_ok) {
-      auto const pairs = protocol::jsc::compress(upper_text);
+      auto const pairs = protocol::jsc::compress_mixed_case(orig_text);
       protocol::jsc::Codeword bits;
       for (auto const &[cw, _] : pairs) {
         bits.insert(bits.end(), cw.begin(), cw.end());
       }
-      // Verify exact round-trip (note: jsc::decompress pads/truncates at
-      // codewords)
-      std::string const roundtrip = protocol::jsc::decompress(bits);
-      if (!bits.empty() && roundtrip == upper_text &&
+      std::string const roundtrip =
+          protocol::jsc::decompress_mixed_case(bits);
+      if (!bits.empty() && roundtrip == orig_text &&
           ((bits.size() + 1 + 7) / 8) < payload.size() + 2) {
         // Pad to a full 72-bit block boundary with one '0' stop bit followed
         // by '1's so Demodulator can strip padding
@@ -465,12 +469,12 @@ std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
                 }
               }
             }
-            std::string text = protocol::jsc::decompress(bits);
+            std::string text = protocol::jsc::decompress_mixed_case(bits);
             if (text.empty() && !final_update) {
               for (int trim = 1;
                    trim <= 16 && trim < static_cast<int>(bits.size()); ++trim) {
                 protocol::jsc::Codeword prefix(bits.begin(), bits.end() - trim);
-                text = protocol::jsc::decompress(prefix);
+                text = protocol::jsc::decompress_mixed_case(prefix);
                 if (!text.empty())
                   break;
               }

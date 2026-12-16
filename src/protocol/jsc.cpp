@@ -206,6 +206,240 @@ std::string decompress(Codeword const& bits) {
   return text;
 }
 
+namespace {
+
+constexpr std::uint32_t kTokLowerLock = 0;  // 5-bit: persistent lowercase
+constexpr std::uint32_t kTokUpperLock = 1;  // 5-bit: persistent uppercase (default)
+constexpr std::uint32_t kTokTitleNext = 2;  // 5-bit: Title-case next token only
+constexpr std::uint32_t kMixedCaseOffset = 3;
+
+enum class TokenCase { Upper, Lower, Title, Mixed };
+
+bool is_lower_alpha(char c) { return c >= 'a' && c <= 'z'; }
+bool is_upper_alpha(char c) { return c >= 'A' && c <= 'Z'; }
+bool is_alpha(char c) { return is_lower_alpha(c) || is_upper_alpha(c); }
+
+char to_upper_ascii(char c) {
+  return is_lower_alpha(c) ? static_cast<char>(c - ('a' - 'A')) : c;
+}
+char to_lower_ascii(char c) {
+  return is_upper_alpha(c) ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+std::string to_upper_str(std::string_view s) {
+  std::string out(s);
+  for (char& c : out) c = to_upper_ascii(c);
+  return out;
+}
+
+// Classifies a token that has at least one ASCII letter.
+TokenCase classify_case(std::string_view s) {
+  bool has_upper = false;
+  bool has_lower = false;
+  bool first_alpha_seen = false;
+  bool first_is_upper = false;
+  bool rest_has_upper = false;
+
+  for (char c : s) {
+    if (!is_alpha(c)) continue;
+    if (!first_alpha_seen) {
+      first_alpha_seen = true;
+      first_is_upper = is_upper_alpha(c);
+    } else if (is_upper_alpha(c)) {
+      rest_has_upper = true;
+    }
+    if (is_upper_alpha(c)) has_upper = true;
+    if (is_lower_alpha(c)) has_lower = true;
+  }
+
+  if (!has_lower) return TokenCase::Upper;
+  if (!has_upper) return TokenCase::Lower;
+  if (first_is_upper && !rest_has_upper) return TokenCase::Title;
+  return TokenCase::Mixed;
+}
+
+// Splits CamelCase / irregular mixed-case chunks at lower->upper boundaries
+// (e.g. "iPhone" -> "i" + "Phone", "JS8Call" -> "JS8" + "Call").
+std::vector<std::string> split_mixed_case(std::string_view word) {
+  std::vector<std::string> parts;
+  std::size_t start = 0;
+  for (std::size_t i = 1; i < word.size(); ++i) {
+    if (is_upper_alpha(word[i]) && !is_upper_alpha(word[i - 1])) {
+      parts.emplace_back(word.substr(start, i - start));
+      start = i;
+    }
+  }
+  parts.emplace_back(word.substr(start));
+  return parts;
+}
+
+}  // namespace
+
+std::vector<CodewordPair> compress_mixed_case(std::string const& text) {
+  std::vector<CodewordPair> encoded;
+  bool locked_lower = false;  // Frame starts in Uppercase Lock
+
+  std::size_t word_start = 0;
+  while (true) {
+    const std::size_t space = text.find(' ', word_start);
+    const std::size_t word_end =
+        (space == std::string::npos) ? text.size() : space;
+    const bool last_word = (word_end == text.size());
+
+    std::string raw_word = text.substr(word_start, word_end - word_start);
+    bool literal_space = false;
+    if (raw_word.empty() && !last_word) {
+      raw_word = " ";
+      literal_space = true;
+    }
+
+    // Break CamelCase words on case boundaries so longest-prefix dictionary
+    // lookup doesn't merge an uppercase letter with trailing lowercase letters.
+    std::vector<std::string> segments =
+        (classify_case(raw_word) == TokenCase::Mixed)
+            ? split_mixed_case(raw_word)
+            : std::vector<std::string>{raw_word};
+
+    for (std::size_t seg_idx = 0; seg_idx < segments.size(); ++seg_idx) {
+      std::string seg = segments[seg_idx];
+      const bool last_segment = (seg_idx + 1 == segments.size());
+
+      while (!seg.empty()) {
+        std::string upper_query = to_upper_str(seg);
+        bool found = false;
+        const std::uint32_t dict_index = lookup(upper_query, &found);
+        if (!found) return {};  // Unencodable character; fall back to raw UTF-8
+
+        const std::size_t length = jsc_word(dict_index).size();
+        std::string_view matched_orig(seg.data(), length);
+
+        bool has_alpha = false;
+        for (char c : matched_orig) {
+          if (is_alpha(c)) {
+            has_alpha = true;
+            break;
+          }
+        }
+
+        if (has_alpha) {
+          TokenCase tc = classify_case(matched_orig);
+          if (tc == TokenCase::Lower) {
+            if (!locked_lower) {
+              encoded.emplace_back(build_code(kTokLowerLock, false), 0);
+              locked_lower = true;
+            }
+          } else if (tc == TokenCase::Upper) {
+            if (locked_lower) {
+              encoded.emplace_back(build_code(kTokUpperLock, false), 0);
+              locked_lower = false;
+            }
+          } else if (tc == TokenCase::Title) {
+            // Single-letter capitalized token ("I", "A") is just Upper.
+            std::size_t alpha_count = 0;
+            for (char c : matched_orig)
+              if (is_alpha(c)) ++alpha_count;
+            if (alpha_count == 1) {
+              if (locked_lower) {
+                encoded.emplace_back(build_code(kTokUpperLock, false), 0);
+                locked_lower = false;
+              }
+            } else {
+              encoded.emplace_back(build_code(kTokTitleNext, false), 0);
+            }
+          }
+        }
+
+        seg.erase(0, length);
+        const bool completes_word = last_segment && seg.empty();
+        const bool add_space =
+            completes_word && !literal_space && !last_word;
+
+        encoded.emplace_back(
+            build_code(dict_index + kMixedCaseOffset, add_space),
+            static_cast<std::uint32_t>(length + (add_space ? 1 : 0)));
+      }
+    }
+
+    if (last_word) break;
+    word_start = word_end + 1;
+  }
+
+  return encoded;
+}
+
+std::string decompress_mixed_case(Codeword const& bits) {
+  const Parsed parsed = parse_groups(bits);
+  auto const& groups = parsed.groups;
+
+  std::string text;
+  std::size_t next_separator = 0;
+  std::size_t pos = 0;
+  bool locked_lower = false;
+  bool title_next = false;
+
+  while (pos < groups.size()) {
+    std::uint32_t continuation = 0;
+    std::uint32_t count = 0;
+
+    while (pos + count < groups.size() &&
+           groups[pos + count] >= kTerminalValues) {
+      if (count >= kMaxContinuationGroups) return {};
+      continuation =
+          continuation * kContinuationValues +
+          (groups[pos + count] - kTerminalValues);
+      if (continuation >= JSC_SIZE + kMixedCaseOffset) return {};
+      ++count;
+    }
+
+    if (pos + count >= groups.size()) return {};
+
+    const std::uint64_t index =
+        static_cast<std::uint64_t>(continuation) * kTerminalValues +
+        groups[pos + count] + group_base(count);
+    if (index >= JSC_SIZE + kMixedCaseOffset) break;
+
+    if (index == kTokLowerLock) {
+      locked_lower = true;
+      title_next = false;
+    } else if (index == kTokUpperLock) {
+      locked_lower = false;
+      title_next = false;
+    } else if (index == kTokTitleNext) {
+      title_next = true;
+    } else {
+      std::string word(
+          jsc_word(static_cast<std::uint32_t>(index - kMixedCaseOffset)));
+      if (title_next) {
+        bool capitalized = false;
+        for (char& c : word) {
+          if (is_alpha(c)) {
+            if (!capitalized) {
+              c = to_upper_ascii(c);
+              capitalized = true;
+            } else {
+              c = to_lower_ascii(c);
+            }
+          }
+        }
+        title_next = false;
+      } else if (locked_lower) {
+        for (char& c : word) c = to_lower_ascii(c);
+      }
+      text.append(word);
+    }
+
+    if (next_separator < parsed.separators.size() &&
+        parsed.separators[next_separator] == pos + count) {
+      text.push_back(' ');
+      ++next_separator;
+    }
+
+    pos += count + 1;
+  }
+
+  return text;
+}
+
 bool exists(std::string const& w, std::uint32_t* pIndex) {
   bool found = false;
   const std::uint32_t index = lookup(w, &found);
