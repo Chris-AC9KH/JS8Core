@@ -51,10 +51,10 @@ constexpr ModeSpec const &spec_for_mode(Mode mode) {
 
 constexpr int kMaxConsecutiveBadBlocks = 3;
 
-// Standard RSID parameters (F6CTE / fldigi specification) with two unused
-// experimental mode codes (601 = JS8-80, 602 = JS8-160) to avoid collisions.
-constexpr std::uint16_t kRsidCodeJs880 = 601;
-constexpr std::uint16_t kRsidCodeJs8160 = 602;
+// Standard RSID parameters (F6CTE / fldigi specification) with officially
+// reserved mode codes (269 = JS8-80, 270 = JS8-160).
+constexpr std::uint16_t kRsidCodeJs880 = 269;
+constexpr std::uint16_t kRsidCodeJs8160 = 270;
 constexpr int kRsidSymbols = 15;
 constexpr double kRsidToneSpacingHz = 11025.0 / 1024.0;
 constexpr int kRsidSymbolSamples = 1115;
@@ -253,7 +253,7 @@ void build_tx_waveform(std::span<const std::uint8_t> payload,
   };
 
   // 15-symbol RSID preamble centered on the active channel passband
-  // (code 601 for JS8-80, code 602 for JS8-160).
+  // (code 269 for JS8-80, code 270 for JS8-160).
   double const channel_center_hz =
       base_frequency_hz + 3.5 * spec.tone_spacing_hz;
   double const rsid_base_hz =

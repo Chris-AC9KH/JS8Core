@@ -41,7 +41,8 @@ struct DecodedBurst {
 };
 
 // Generates continuous-phase 12 kHz audio samples for an asynchronous JS8-80/160 burst:
-// [5ms ramp] -> [Dual-slope LFM chirp] -> [3-sym gap] -> [7-symbol Costas] -> [N x 58-symbol LDPC blocks] -> [5ms ramp]
+// [5ms ramp] -> [15-symbol RSID (269/270)] -> [3-sym gap] -> [7-symbol Costas] ->
+// [N x 58-symbol LDPC blocks] -> [5ms ramp]
 class Modulator {
  public:
   void start(std::span<const std::uint8_t> payload,
@@ -66,7 +67,7 @@ class Modulator {
 };
 
 // Streaming asynchronous receiver for JS8-80 and JS8-160.
-// Watches a +/- 25 Hz window around `watch_frequency_hz` for the dual-slope chirp,
+// Watches a +/- 25 Hz window around watch_frequency_hz for RSID 269 (JS8-80) or 270 (JS8-160),
 // auto-selects 80 or 160 mode, refines sync on Costas, and tracks drift with +/- 25 Hz AFC.
 class Demodulator {
  public:
