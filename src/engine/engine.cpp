@@ -211,9 +211,12 @@ class Js8EngineImpl final : public Js8Engine {
         deps_(deps),
         js8_80_worker_({
             [this](js8_80::DecodedBurst&& burst, std::uint64_t session) {
-              emit_event(events::Js880Decoded{burst.frequency_hz, burst.snr_db,
-                                              std::move(burst.payload),
-                                              burst.is_final},
+              emit_event(events::Js880Decoded{
+                             burst.frequency_hz,
+                             burst.snr_db,
+                             std::move(burst.payload),
+                             burst.is_final,
+                             burst.mode == js8_80::Mode::Js8_160},
                          session);
             },
             [this](std::string_view msg) { report_error(msg); },
@@ -893,10 +896,37 @@ class Js8EngineImpl final : public Js8Engine {
     }
   }
 
-  // JS8 80 modem
+  // JS8 80 / 160 modem
   bool transmit_js8_80(std::span<const std::uint8_t> payload,
                        double audio_frequency_hz,
                        double tx_delay_s) override {
+    return transmit_fast_fsk(payload, audio_frequency_hz, tx_delay_s,
+                             js8_80::Mode::Js8_80);
+  }
+
+  bool transmit_js8_160(std::span<const std::uint8_t> payload,
+                        double audio_frequency_hz,
+                        double tx_delay_s) override {
+    return transmit_fast_fsk(payload, audio_frequency_hz, tx_delay_s,
+                             js8_80::Mode::Js8_160);
+  }
+  
+  void set_js8_80_frequency(double audio_frequency_hz) override {
+    js8_80_worker_.set_frequency(audio_frequency_hz);
+  }
+  
+  double js8_80_tx_duration_seconds() const override {
+    std::lock_guard<std::mutex> lock(tx_mutex_);
+    return js8_80_modulator_.duration_seconds();
+  }
+
+  std::int64_t time_drift_ms() const override { return time_drift_ms_.load(); }
+
+ private:
+  bool transmit_fast_fsk(std::span<const std::uint8_t> payload,
+                         double audio_frequency_hz,
+                         double tx_delay_s,
+                         js8_80::Mode mode) {
     std::lock_guard<std::recursive_mutex> guard(tx_lifecycle_mutex_);
     if (tx_output_stopping_ || tx_shutdown_pending_.load() || !tx_permitted() || payload.empty()) {
       return false;
@@ -912,27 +942,15 @@ class Js8EngineImpl final : public Js8Engine {
       reset_tx_playback_locked(true);
       tx_modulator_.stop();
       tx_resampler_.reset();
-      js8_80_modulator_.start(payload, audio_frequency_hz, tx_delay_s);
+      js8_80_modulator_.start(payload, audio_frequency_hz, tx_delay_s, mode);
     }
     if (!start_tx_output()) {
       stop_transmit();
       return false;
     }
-      return true;
-    }
-  
-  void set_js8_80_frequency(double audio_frequency_hz) override {
-    js8_80_worker_.set_frequency(audio_frequency_hz);
-  }
-  
-  double js8_80_tx_duration_seconds() const override {
-    std::lock_guard<std::mutex> lock(tx_mutex_);
-    return js8_80_modulator_.duration_seconds();
+    return true;
   }
 
-  std::int64_t time_drift_ms() const override { return time_drift_ms_.load(); }
-
- private:
   struct TxFrame {
     std::array<int, protocol::kJs8NumSymbols> tones{};
     int bits = 0;

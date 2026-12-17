@@ -209,12 +209,13 @@ struct Spectrum {
   float peak_db = 0.0f;
 };
 
-// JS8 80 modem
+// JS8 80 / 160 modem
 struct Js880Decoded {
   float frequency_hz = 0.0f;
   float snr_db = 0.0f;
   std::vector<std::uint8_t> payload;
   bool is_final = true;
+  bool is_160 = false;
 };
 
 using Variant = std::variant<DecodeStarted, SyncStart, SyncState, Decoded, DecodeFinished, Spectrum, Js880Decoded>;
@@ -371,6 +372,9 @@ public:
   virtual bool transmit_js8_80(std::span<const std::uint8_t> payload,
                                double audio_frequency_hz,
                                double tx_delay_s = 0.0) = 0;
+  virtual bool transmit_js8_160(std::span<const std::uint8_t> payload,
+                                double audio_frequency_hz,
+                                double tx_delay_s = 0.0) = 0;
   virtual void set_js8_80_frequency(double audio_frequency_hz) = 0;
   virtual double js8_80_tx_duration_seconds() const = 0;
 };

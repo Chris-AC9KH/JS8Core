@@ -18,7 +18,6 @@
 #include <vector>
 
 #include "js8core/protocol/constants.hpp"
-#include "search_cache.hpp"
 
 namespace js8core::js8_80 {
 
@@ -27,22 +26,28 @@ inline constexpr int kSymbolSamples = 1200;                     // 100 ms (10 ba
 inline constexpr double kToneSpacingHz = 10.0;                  // 8 tones = 80 Hz wide
 inline constexpr int kNumTones = 8;
 inline constexpr double kMaxAfcOffsetHz = 25.0;                 // +/- 25 Hz AFC
-inline constexpr std::uint16_t kExperimentalRsidCode = 255;
+
+enum class Mode : std::uint8_t {
+  Js8_80 = 0,
+  Js8_160 = 1,
+};
 
 struct DecodedBurst {
   float frequency_hz = 0.0f;
   float snr_db = 0.0f;
   std::vector<std::uint8_t> payload;
   bool is_final = true;
+  Mode mode = Mode::Js8_80;
 };
 
-// Generates continuous-phase 12 kHz audio samples for an asynchronous JS8 80 burst:
-// [5ms ramp] -> [7-tone RSID (14 symbols)] -> [3-sym gap] -> [7-symbol Costas] -> [N x 58-symbol LDPC blocks] -> [5ms ramp]
+// Generates continuous-phase 12 kHz audio samples for an asynchronous JS8-80/160 burst:
+// [5ms ramp] -> [Dual-slope LFM chirp] -> [3-sym gap] -> [7-symbol Costas] -> [N x 58-symbol LDPC blocks] -> [5ms ramp]
 class Modulator {
  public:
   void start(std::span<const std::uint8_t> payload,
              double base_frequency_hz,
-             double tx_delay_s = 0.0);
+             double tx_delay_s = 0.0,
+             Mode mode = Mode::Js8_80);
   void stop();
 
   bool is_idle() const { return idle_.load(std::memory_order_acquire); }
@@ -60,9 +65,9 @@ class Modulator {
   std::atomic<bool> idle_{true};
 };
 
-// Streaming asynchronous receiver for JS8 80.
-// Watches a +/- 25 Hz window around `watch_frequency_hz` for the RSID trigger,
-// refines sync on the 7-symbol Costas header, and tracks carrier drift with +/- 25 Hz AFC.
+// Streaming asynchronous receiver for JS8-80 and JS8-160.
+// Watches a +/- 25 Hz window around `watch_frequency_hz` for the dual-slope chirp,
+// auto-selects 80 or 160 mode, refines sync on Costas, and tracks drift with +/- 25 Hz AFC.
 class Demodulator {
  public:
   Demodulator();
@@ -81,6 +86,7 @@ class Demodulator {
     std::uint64_t rsid_end_pos = 0;
     double base_hz = 1500.0;
     double ratio = 0.0;
+    Mode mode = Mode::Js8_80;
   };
 
   void process_rsid_window();
@@ -94,14 +100,15 @@ class Demodulator {
   double locked_base_hz_ = 1500.0;
   double acquired_hz_ = 1500.0;  // Costas lock; centre of the AFC clamp
   State state_ = State::SearchingRsid;
+  Mode active_mode_ = Mode::Js8_80;
 
   std::deque<float> buffer_;
   std::uint64_t buffer_origin_ = 0;  // stream position of buffer_[0]
-  RsidCache rsid_cache_;
   std::size_t samples_since_rsid_check_ = 0;
-  double peak_ratio_ = 0.0;  // best RSID candidate waiting to be confirmed
+  double peak_ratio_ = 0.0;  // best chirp candidate waiting to be confirmed
   double peak_center_hz_ = 0.0;
   int peak_lag_ = 0;
+  Mode peak_mode_ = Mode::Js8_80;
   std::deque<PendingRsid> pending_rsids_;
   std::vector<std::uint8_t> assembled_payload_;
   std::vector<float> block_snrs_;
