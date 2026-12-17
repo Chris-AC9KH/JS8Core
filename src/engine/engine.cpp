@@ -646,13 +646,6 @@ class Js8EngineImpl final : public Js8Engine {
       }
     }
 
-    if (produced > 0 && js8_80_worker_.is_enabled()) {
-      if (!js8_80_worker_.submit_samples({rx_float_.data(), produced}, capture_session)) {
-        log_info("JS8 80 demodulator backlog overflow; resyncing",
-                 &deferred_logs);
-      }
-    }
-
     if (callbacks_.on_event && frames > 0) {
       auto const now = std::chrono::steady_clock::now();
       if (now - last_spectrum_time_ >= kSpectrumInterval) {
@@ -1037,15 +1030,6 @@ class Js8EngineImpl final : public Js8Engine {
       spectrum_queue_.clear();
     }
     js8_80_worker_.reset();
-<<<<<<< HEAD
-    {
-      std::lock_guard<std::mutex> lock(js8_80_mutex_);
-      js8_80_queue_.clear();
-      js8_80_reset_requested_ = true;
-    }
-    js8_80_cv_.notify_one();
-=======
->>>>>>> cad46c6 (refactor(js8_80): extract demodulator worker thread from engine)
     {
       std::lock_guard<std::mutex> lock(event_mutex_);
       event_queue_.clear();

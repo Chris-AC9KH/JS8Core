@@ -4,6 +4,9 @@ Technical architecture, decoding tiers, and DSP validation reports for **JS8Core
 
 ---
 
+## Modems
+* JS8-80/JS8-160 [Specification Sheet](JS8_80.md) - New modems introduced in JS8Core v2
+
 ## Decoder Architecture & Tiers
 * [Primary Decode](primary-decode.md) — Baseline decoding stage and performance ([Results 
 JSON](primary-decode-results.json))
