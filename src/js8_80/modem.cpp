@@ -49,7 +49,7 @@ constexpr ModeSpec const &spec_for_mode(Mode mode) {
   return (mode == Mode::Js8_160) ? kSpec160 : kSpec80;
 }
 
-constexpr int kMaxConsecutiveBadBlocks = 3;
+constexpr int kMaxConsecutiveBadBlocks = 6;
 
 // Standard RSID parameters (F6CTE / fldigi specification) with officially
 // reserved mode codes (269 = JS8-80, 270 = JS8-160).
@@ -307,6 +307,71 @@ void build_tx_waveform(std::span<const std::uint8_t> payload,
   }
 }
 
+// Helper methods to unpack bytes to protocol::jsc::Codeword bits
+// and pick the cleanest bit alignment after a fade
+protocol::jsc::Codeword bytes_to_bits(std::span<const std::uint8_t> bytes,
+                                      bool strip_final_padding) {
+  protocol::jsc::Codeword bits;
+  bits.reserve(bytes.size() * 8);
+  for (std::uint8_t byte : bytes) {
+    for (int b = 7; b >= 0; --b) {
+      bits.push_back(((byte >> b) & 1u) != 0);
+    }
+  }
+  if (strip_final_padding) {
+    for (int i = static_cast<int>(bits.size()) - 1; i >= 0; --i) {
+      if (!bits[static_cast<std::size_t>(i)]) {
+        bits.erase(bits.begin() + i, bits.end());
+        break;
+      }
+    }
+  }
+  return bits;
+}
+
+std::string decode_resynced_segment(protocol::jsc::Codeword const &bits,
+                                    bool is_last_segment,
+                                    bool final_update) {
+  std::string best;
+  int best_score = -1;
+  int const max_skip = std::min<int>(15, static_cast<int>(bits.size()) / 2);
+
+  for (int skip = 0; skip <= max_skip; ++skip) {
+    int const max_trim = (is_last_segment && !final_update) ? 16 : 0;
+    for (int trim = 0;
+         trim <= max_trim &&
+         skip + trim < static_cast<int>(bits.size());
+         ++trim) {
+      protocol::jsc::Codeword slice(
+          bits.begin() + skip, bits.end() - trim);
+      std::string text = protocol::jsc::decompress_mixed_case(slice);
+      if (text.empty()) {
+        continue;
+      }
+      int score = 0;
+      for (unsigned char ch : text) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == ' ' || ch == '\n') {
+          score += 3;
+        } else if (ch >= 0x20 && ch <= 0x7E) {
+          score += 1;
+        } else {
+          score -= 4;
+        }
+      }
+      // Prefer minimal skip on ties.
+      score -= skip;
+      if (score > best_score) {
+        best_score = score;
+        best = std::move(text);
+      }
+      if (trim == 0 && score > 0) {
+        break;
+      }
+    }
+  }
+  return best;
+}
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -369,6 +434,8 @@ void Demodulator::set_watch_frequency(double frequency_hz) {
   samples_since_rsid_check_ = 0;
   peak_ratio_ = 0.0;
   assembled_payload_.clear();
+  compressed_segments_.clear();
+  pending_compressed_gap_ = 0;
   consecutive_bad_blocks_ = 0;
   block_snrs_.clear();
   is_compressed_ = false;
@@ -389,6 +456,8 @@ void Demodulator::reset() {
   samples_since_rsid_check_ = 0;
   peak_ratio_ = 0.0;
   assembled_payload_.clear();
+  compressed_segments_.clear();
+  pending_compressed_gap_ = 0;
   consecutive_bad_blocks_ = 0;
   block_snrs_.clear();
   is_compressed_ = false;
@@ -498,36 +567,37 @@ std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
           burst.mode = active_mode_;
 
           if (is_compressed_) {
-            if (assembled_payload_.empty())
+            if (compressed_segments_.empty()) {
               return;
-            protocol::jsc::Codeword bits;
-            bits.reserve(assembled_payload_.size() * 8);
-            for (std::uint8_t byte : assembled_payload_) {
-              for (int b = 7; b >= 0; --b) {
-                bits.push_back(((byte >> b) & 1u) != 0);
-              }
             }
-            if (final_update) {
-              for (int i = static_cast<int>(bits.size()) - 1; i >= 0; --i) {
-                if (!bits[static_cast<std::size_t>(i)]) {
-                  bits.erase(bits.begin() + i, bits.end());
-                  break;
+            std::string combined;
+            for (std::size_t i = 0; i < compressed_segments_.size(); ++i) {
+              auto const &seg = compressed_segments_[i];
+              bool const is_last_seg = (i + 1 == compressed_segments_.size());
+              auto bits = bytes_to_bits(seg.bytes, final_update && is_last_seg);
+
+              if (seg.gap_blocks_before > 0) {
+                combined += " [?] ";
+                combined += decode_resynced_segment(bits, is_last_seg, final_update);
+              } else {
+                std::string text = protocol::jsc::decompress_mixed_case(bits);
+                if (text.empty() && !final_update) {
+                  for (int trim = 1;
+                       trim <= 16 && trim < static_cast<int>(bits.size()); ++trim) {
+                    protocol::jsc::Codeword prefix(bits.begin(), bits.end() - trim);
+                    text = protocol::jsc::decompress_mixed_case(prefix);
+                    if (!text.empty()) {
+                      break;
+                    }
+                  }
                 }
+                combined += text;
               }
             }
-            std::string text = protocol::jsc::decompress_mixed_case(bits);
-            if (text.empty() && !final_update) {
-              for (int trim = 1;
-                   trim <= 16 && trim < static_cast<int>(bits.size()); ++trim) {
-                protocol::jsc::Codeword prefix(bits.begin(), bits.end() - trim);
-                text = protocol::jsc::decompress_mixed_case(prefix);
-                if (!text.empty())
-                  break;
-              }
-            }
-            if (text.empty() && !final_update)
+            if (combined.empty() && !final_update) {
               return;
-            burst.payload.assign(text.begin(), text.end());
+            }
+            burst.payload.assign(combined.begin(), combined.end());
           } else {
             if (assembled_payload_.size() < 2)
               return;
@@ -547,36 +617,57 @@ std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
         if (!decode_next_block(block_bytes, is_first, is_last, block_compressed,
                                block_snr)) {
           ++consecutive_bad_blocks_;
-          bool const carrier_dropped = (block_snr < -21.0f);
+          bool const carrier_dropped =
+              (consecutive_bad_blocks_ >= 2 && block_snr < -24.0f);
           if (carrier_dropped ||
               consecutive_bad_blocks_ > kMaxConsecutiveBadBlocks ||
-              assembled_payload_.empty()) {
+              (consecutive_bad_blocks_ >= 2 && assembled_payload_.empty())) {
             emit_current(true);
             state_ = State::SearchingRsid;
             active_mode_ = Mode::Js8_80;
             assembled_payload_.clear();
+            compressed_segments_.clear();
+            pending_compressed_gap_ = 0;
             block_snrs_.clear();
             consecutive_bad_blocks_ = 0;
             is_compressed_ = false;
             continue;
           }
+          emit_current(false);
           continue;
         }
 
-        if (consecutive_bad_blocks_ > 0 && !is_compressed_) {
+        if (is_first) {
+          is_compressed_ = block_compressed;
+          compressed_segments_.clear();
+          pending_compressed_gap_ = 0;
+        } else if (assembled_payload_.empty() && consecutive_bad_blocks_ > 0) {
+          is_compressed_ = true;
+        }
+
+        if (is_compressed_) {
+          if (consecutive_bad_blocks_ > 0) {
+            pending_compressed_gap_ += consecutive_bad_blocks_;
+          }
+          if (compressed_segments_.empty() || pending_compressed_gap_ > 0) {
+            compressed_segments_.push_back(
+                {block_bytes, pending_compressed_gap_});
+            pending_compressed_gap_ = 0;
+          } else {
+            auto &cur = compressed_segments_.back().bytes;
+            cur.insert(cur.end(), block_bytes.begin(), block_bytes.end());
+          }
+        } else if (consecutive_bad_blocks_ > 0) {
           constexpr std::string_view kMissing = " [?]     ";
           for (int b = 0; b < consecutive_bad_blocks_; ++b) {
             assembled_payload_.insert(assembled_payload_.end(),
                                       kMissing.begin(), kMissing.end());
           }
         }
-        consecutive_bad_blocks_ = 0;
 
-        if (is_first) {
-          is_compressed_ = block_compressed;
-        }
-        assembled_payload_.insert(assembled_payload_.end(), block_bytes.begin(),
-                                  block_bytes.end());
+        consecutive_bad_blocks_ = 0;
+        assembled_payload_.insert(assembled_payload_.end(),
+                                  block_bytes.begin(), block_bytes.end());
         block_snrs_.push_back(block_snr);
         emit_current(is_last);
 
@@ -584,6 +675,8 @@ std::vector<DecodedBurst> Demodulator::process(std::span<const float> samples) {
           state_ = State::SearchingRsid;
           active_mode_ = Mode::Js8_80;
           assembled_payload_.clear();
+          compressed_segments_.clear();
+          pending_compressed_gap_ = 0;
           block_snrs_.clear();
           consecutive_bad_blocks_ = 0;
           is_compressed_ = false;

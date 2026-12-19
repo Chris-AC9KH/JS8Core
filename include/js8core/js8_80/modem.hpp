@@ -112,6 +112,15 @@ class Demodulator {
   Mode peak_mode_ = Mode::Js8_80;
   std::deque<PendingRsid> pending_rsids_;
   std::vector<std::uint8_t> assembled_payload_;
+
+  struct CompressedSegment {
+    std::vector<std::uint8_t> bytes;
+    int gap_blocks_before = 0;
+  };
+
+  std::vector<CompressedSegment> compressed_segments_;
+  int pending_compressed_gap_ = 0;
+
   std::vector<float> block_snrs_;
   int consecutive_bad_blocks_ = 0;
   bool is_compressed_ = false;
